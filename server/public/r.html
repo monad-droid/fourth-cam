@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Notes</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;font:14px system-ui,sans-serif;-webkit-user-select:none;user-select:none}
+  body{background:#050505;color:#2c2c2c}
+  #blank{position:fixed;inset:0;background:#f7f6f2;display:none}
+  #blank textarea{box-sizing:border-box;width:100%;height:100%;border:0;outline:0;resize:none;background:transparent;padding:28px;font:17px/1.5 system-ui,sans-serif;color:#222}
+  #run{display:none}
+  #t{position:fixed;top:12px;left:16px;font-size:13px;font-variant-numeric:tabular-nums;color:#2c2c2c}
+  #d{position:fixed;top:17px;right:18px;width:6px;height:6px;border-radius:50%;background:#6b4e00}
+  #d.ok{background:#1d5c27}
+  #s{position:fixed;left:0;right:0;bottom:0;height:72px;touch-action:none}
+  #f{position:absolute;left:0;bottom:0;height:2px;width:0;background:#333}
+  #f.go{width:100%;transition:width 2s linear}
+  #m{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#555;font-size:18px}
+</style>
+</head>
+<body>
+<div id="blank"><textarea aria-label="note"></textarea></div>
+<div id="run">
+  <div id="t">0:00</div>
+  <div id="d"></div>
+  <div id="m"></div>
+  <div id="s"><div id="f"></div></div>
+</div>
+<script>
+(() => {
+'use strict';
+const TOKEN_KEY = 'fc_device_token';
+let token = null;
+try { token = localStorage.getItem(TOKEN_KEY); } catch (_) {}
+if (!token) { document.getElementById('blank').style.display = 'block'; return; }  // unpaired: inert notes screen
+document.getElementById('run').style.display = 'block';
+
+const $ = (id) => document.getElementById(id);
+const TIMESLICE = 3000;
+const MIMES = [
+  'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp9',
+  'video/webm;codecs=vp8,opus', 'video/webm;codecs=vp8',
+  'video/webm;codecs=h264,opus', 'video/webm;codecs=h264',
+  'video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4',
+];
+const MIME = (window.MediaRecorder && MIMES.find((m) => MediaRecorder.isTypeSupported(m))) || '';
+const rnd = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
+// Session id starts with a UTC timestamp so leftover sessions sort (and upload) oldest-first.
+const SID = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z') + '-' + rnd(6);
+const T0 = Date.now();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+
+// ---------------- local queue: IndexedDB, with in-memory fallback ----------------
+let db = null;
+const mem = { chunks: new Map(), events: new Map(), held: new Map(), k: 0 };
+function openDb() {
+  return new Promise((res) => {
+    let r;
+    try { r = indexedDB.open('notes-db', 1); } catch (_) { return res(null); }
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      d.createObjectStore('chunks', { keyPath: ['sid', 'seq'] });
+      d.createObjectStore('events', { keyPath: 'k', autoIncrement: true });
+      d.createObjectStore('held', { keyPath: ['sid', 'seq'] });
+    };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => res(null);
+    r.onblocked = () => res(null);
+  });
+}
+function req2p(r) { return new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
+function txDone(t) { return new Promise((res, rej) => { t.oncomplete = () => res(); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error); }); }
+const Q = {
+  async put(store, v) {
+    if (db) { try { const t = db.transaction(store, 'readwrite'); t.objectStore(store).put(v); await txDone(t); return; } catch (e) { logEv('idb-error', { op: 'put', e: String(e) }, true); } }
+    if (store === 'events') { v.k = 'm' + (++mem.k); mem.events.set(v.k, v); } else mem[store].set(v.sid + '/' + v.seq, v);
+  },
+  async firstChunk() {
+    if (db) {
+      try {
+        const t = db.transaction('chunks', 'readonly');
+        const c = await req2p(t.objectStore('chunks').openCursor());
+        if (c) return c.value;
+      } catch (_) {}
+    }
+    let best = null;
+    for (const v of mem.chunks.values()) if (!best || v.sid < best.sid || (v.sid === best.sid && v.seq < best.seq)) best = v;
+    return best;
+  },
+  async del(store, key) {
+    if (store === 'events') { if (mem.events.delete(key)) return; }
+    else if (mem[store].delete(key[0] + '/' + key[1])) return;
+    if (db) { const t = db.transaction(store, 'readwrite'); t.objectStore(store).delete(key); await txDone(t); }
+  },
+  async events(limit) {
+    const out = [];
+    if (db) {
+      try {
+        const t = db.transaction('events', 'readonly');
+        out.push(...await req2p(t.objectStore('events').getAll(undefined, limit)));
+      } catch (_) {}
+    }
+    for (const v of mem.events.values()) { if (out.length >= limit) break; out.push(v); }
+    return out;
+  },
+  async countChunks() {
+    let n = mem.chunks.size;
+    if (db) { try { n += await req2p(db.transaction('chunks', 'readonly').objectStore('chunks').count()); } catch (_) {} }
+    return n;
+  },
+};
+
+// ---------------- event log ----------------
+let evN = 0;
+const recentEvents = []; // in-memory copy for a last-gasp keepalive send on pagehide
+function logEv(type, d, memOnly) {
+  const e = { id: `${SID}:${evN++}`, sid: SID, type, t: Date.now(), iso: new Date().toISOString(), perf: Math.round(performance.now()), vis: document.visibilityState, d: d || null };
+  recentEvents.push(e); if (recentEvents.length > 200) recentEvents.shift();
+  // mem keys are strings so they never collide with IndexedDB's numeric auto-increment keys
+  if (memOnly || !db) { e.k = 'm' + (++mem.k); mem.events.set(e.k, e); } else Q.put('events', e).catch(() => {});
+  scheduleEvents();
+}
+let evTimer = null;
+function scheduleEvents(ms = 1500) { if (!evTimer) evTimer = setTimeout(() => { evTimer = null; pumpEvents(); }, ms); }
+let evBusy = false;
+async function pumpEvents() {
+  if (evBusy) return; evBusy = true;
+  try {
+    for (let i = 0; i < 20; i++) {
+      const evs = await Q.events(300);
+      if (!evs.length) break;
+      // group by session (leftover events from earlier loads belong to their own session)
+      const bySid = new Map();
+      for (const e of evs) { if (!bySid.has(e.sid)) bySid.set(e.sid, []); bySid.get(e.sid).push(e); }
+      let failed = false;
+      for (const [sid, list] of bySid) {
+        try {
+          const r = await fetch(`/api/events/${sid}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Device-Token': token }, body: JSON.stringify({ events: list.map(({ k, ...e }) => e) }) });
+          if (!r.ok) { failed = true; continue; }
+          for (const e of list) await Q.del('events', e.k);
+        } catch (_) { failed = true; }
+      }
+      if (failed) { scheduleEvents(5000); break; }
+    }
+  } finally { evBusy = false; }
+}
+function lastGaspEvents() {
+  // Best effort while the page is going away; duplicates are possible (event ids are unique).
+  try {
+    const list = recentEvents.slice(-100);
+    fetch(`/api/events/${SID}`, { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json', 'X-Device-Token': token }, body: JSON.stringify({ events: list, lastGasp: true }) }).catch(() => {});
+  } catch (_) {}
+}
+
+// ---------------- chunk upload ----------------
+let lastOk = false, authFailed = false;
+function setDot() { Q.countChunks().then((n) => { $('d').className = (n === 0 && lastOk) ? 'ok' : ''; }); }
+let wakeUp = null;
+function kick() { if (wakeUp) { const w = wakeUp; wakeUp = null; w(); } pump(); }
+function sleepOrKick(ms) { return new Promise((r) => { const t = setTimeout(() => { wakeUp = null; r(); }, ms); wakeUp = () => { clearTimeout(t); r(); }; }); }
+
+async function sendChunk(c) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), 45000);
+  try {
+    const r = await fetch(`/api/chunk/${c.sid}/${c.seq}`, {
+      method: 'POST', signal: ctl.signal, body: c.data,
+      headers: { 'X-Device-Token': token, 'Content-Type': 'application/octet-stream', 'X-Mime': c.mime, 'X-Segment': String(c.seg), 'X-Client-Time': String(c.t), 'X-SHA256': c.sha },
+    });
+    if (r.ok) { const j = await r.json().catch(() => null); return j && j.sha256 === c.sha ? 'ok' : 'retry'; }
+    if (r.status === 401 || r.status === 403) return 'auth';
+    if (r.status === 409) return 'conflict';
+    return 'retry';
+  } catch (_) { return 'retry'; } finally { clearTimeout(to); }
+}
+
+let pumping = false, backoff = 0;
+async function pump() {
+  if (pumping) return; pumping = true;
+  try {
+    for (;;) {
+      const c = await Q.firstChunk();   // oldest first: leftovers from earlier loads go before this session
+      if (!c) break;
+      const r = await sendChunk(c);
+      if (r === 'ok') { await Q.del('chunks', [c.sid, c.seq]); lastOk = true; authFailed = false; backoff = 0; setDot(); continue; }
+      if (r === 'conflict') { // never happens in normal use; keep the data, stop retrying it
+        await Q.put('held', c); await Q.del('chunks', [c.sid, c.seq]); logEv('upload-conflict', { sid: c.sid, seq: c.seq }); continue;
+      }
+      lastOk = false; setDot();
+      if (r === 'auth') { if (!authFailed) logEv('upload-auth-fail'); authFailed = true; backoff = 60000; }
+      else backoff = Math.min(backoff ? backoff * 2 : 1000, 30000);
+      await sleepOrKick(backoff);
+    }
+  } finally { pumping = false; setDot(); }
+}
+
+// ---------------- recording ----------------
+let seq = 0, seg = -1, stream = null, rec = null;
+let recording = false, starting = false, userStopped = false, pendingSaves = 0;
+let retryDelay = 3000, retryTimer = null;
+
+async function saveChunk(segNo, mime, blob) {
+  const n = seq++; const t = Date.now();   // seq assigned synchronously, in arrival order
+  pendingSaves++;
+  try {
+    const data = await blob.arrayBuffer();
+    const sha = hex(await crypto.subtle.digest('SHA-256', data));
+    await Q.put('chunks', { sid: SID, seq: n, seg: segNo, mime, t, sha, data });
+  } catch (e) { logEv('save-error', { seq: n, e: String(e) }); }
+  finally { pendingSaves--; }
+  kick();
+}
+
+const CONSTRAINTS = {
+  video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+  // Raw-ish audio: noise suppression can erase a voice at the window. AGC on to lift distant speech.
+  audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true },
+};
+
+async function startSegment(why) {
+  if (starting || recording || userStopped) return;
+  if (document.visibilityState !== 'visible') return;
+  clearTimeout(retryTimer); retryTimer = null;
+  starting = true;
+  logEv('gum-request', { why });
+  try {
+    if (!window.MediaRecorder) throw new Error('MediaRecorder unsupported');
+    const s = await navigator.mediaDevices.getUserMedia(CONSTRAINTS);
+    if (userStopped) { s.getTracks().forEach((t) => t.stop()); return; }
+    stream = s; seg++; recording = true; retryDelay = 3000;
+    const mySeg = seg;
+    s.getTracks().forEach((tr) => {
+      tr.addEventListener('ended', () => endSegment(`${tr.kind}-track-ended`));
+      tr.addEventListener('mute', () => logEv('track-mute', { kind: tr.kind }));
+      tr.addEventListener('unmute', () => logEv('track-unmute', { kind: tr.kind }));
+    });
+    const r = new MediaRecorder(s, MIME ? { mimeType: MIME } : undefined);
+    rec = r;
+    r.ondataavailable = (e) => { if (e.data && e.data.size) saveChunk(mySeg, r.mimeType || MIME || e.data.type, e.data); };
+    r.onerror = (e) => { logEv('recorder-error', { seg: mySeg, e: String(e.error || e) }); endSegment('recorder-error'); };
+    r.onstop = () => logEv('recorder-stop', { seg: mySeg });
+    r.start(TIMESLICE);
+    const vt = s.getVideoTracks()[0], at = s.getAudioTracks()[0];
+    logEv('segment-start', { seg: mySeg, why, mime: r.mimeType || MIME, video: vt && vt.getSettings(), audio: at && at.getSettings(), label: vt && vt.label });
+    wakeLock();
+  } catch (e) {
+    logEv('gum-error', { name: e.name, msg: e.message });
+    scheduleRetry();
+  } finally { starting = false; }
+}
+
+function endSegment(reason) {
+  if (!recording) return;
+  recording = false;
+  logEv('segment-end', { seg, reason });
+  try { if (rec && rec.state !== 'inactive') rec.stop(); } catch (_) {}   // emits the final chunk
+  try { stream && stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+  stream = null;
+  kick();
+  if (!userStopped) scheduleRetry(true);
+}
+
+function scheduleRetry(now) {
+  if (userStopped || recording || retryTimer) return;
+  const d = now ? 500 : retryDelay;
+  if (!now) retryDelay = Math.min(retryDelay * 2, 30000);
+  retryTimer = setTimeout(() => { retryTimer = null; startSegment('retry'); if (!recording && !starting) scheduleRetry(); }, d);
+}
+
+// ---------------- wake lock ----------------
+let wl = null;
+async function wakeLock() {
+  if (!('wakeLock' in navigator) || wl || document.visibilityState !== 'visible' || userStopped) return;
+  try {
+    wl = await navigator.wakeLock.request('screen');
+    logEv('wakelock', { ok: true });
+    wl.addEventListener('release', () => { wl = null; logEv('wakelock-release'); });
+  } catch (e) { logEv('wakelock', { ok: false, e: e.name }); }
+}
+
+// ---------------- lifecycle events ----------------
+document.addEventListener('visibilitychange', () => {
+  logEv('visibilitychange', { state: document.visibilityState });
+  if (document.visibilityState === 'hidden') {
+    try { if (rec && rec.state === 'recording') rec.requestData(); } catch (_) {}   // flush what we have right now
+    lastGaspEvents();
+  } else {
+    wakeLock();
+    if (!recording) startSegment('visible');
+    kick(); pumpEvents();
+  }
+});
+window.addEventListener('pagehide', (e) => {
+  logEv('pagehide', { persisted: e.persisted }, true);
+  try { if (rec && rec.state === 'recording') rec.requestData(); } catch (_) {}
+  lastGaspEvents();
+});
+window.addEventListener('pageshow', (e) => { logEv('pageshow', { persisted: e.persisted }); if (e.persisted && !recording) startSegment('pageshow'); });
+document.addEventListener('freeze', () => { logEv('freeze', null, true); try { if (rec && rec.state === 'recording') rec.requestData(); } catch (_) {} lastGaspEvents(); });
+document.addEventListener('resume', () => { logEv('resume'); kick(); if (!recording) startSegment('resume'); });
+window.addEventListener('online', () => { logEv('online'); backoff = 0; kick(); pumpEvents(); });
+window.addEventListener('offline', () => logEv('offline'));
+if (navigator.mediaDevices) navigator.mediaDevices.addEventListener('devicechange', () => { logEv('devicechange'); if (!recording) startSegment('devicechange'); });
+
+// ---------------- clock + throttling detector ----------------
+let lastTick = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  if (now - lastTick > 2500) logEv('timer-gap', { ms: now - lastTick });   // shows if the page was throttled/suspended
+  lastTick = now;
+  if (userStopped) return;
+  const s = Math.floor((now - T0) / 1000);
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, ss = String(s % 60).padStart(2, '0');
+  $('t').textContent = h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+}, 1000);
+
+// ---------------- stop: press and hold 2 s ----------------
+let holdTimer = null;
+const strip = $('s'), fill = $('f');
+function holdCancel() { clearTimeout(holdTimer); holdTimer = null; fill.className = ''; }
+strip.addEventListener('pointerdown', (e) => {
+  if (userStopped) return;
+  try { strip.setPointerCapture(e.pointerId); } catch (_) {}
+  fill.className = 'go';
+  holdTimer = setTimeout(() => { holdTimer = null; stopAll(); }, 2000);
+});
+['pointerup', 'pointercancel', 'lostpointercapture'].forEach((ev) => strip.addEventListener(ev, () => { if (holdTimer) holdCancel(); }));
+strip.addEventListener('contextmenu', (e) => e.preventDefault());
+
+async function stopAll() {
+  userStopped = true;
+  clearTimeout(retryTimer); retryTimer = null;
+  fill.className = '';
+  logEv('user-stop', { seg });
+  if (recording && rec) {
+    const stopped = new Promise((r) => rec.addEventListener('stop', r, { once: true }));
+    recording = false;
+    try { rec.stop(); } catch (_) {}
+    await Promise.race([stopped, sleep(3000)]);
+  }
+  try { stream && stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+  if (wl) { try { await wl.release(); } catch (_) {} }
+  $('t').style.display = 'none';
+  const m = $('m'); m.style.display = 'flex'; m.textContent = '…';
+  while (pendingSaves > 0) await sleep(100);
+  for (;;) {   // flush: wait until every chunk (this and earlier sessions) is on the server
+    kick(); await pumpEvents();
+    if (await Q.countChunks() === 0 && (await Q.events(1)).length === 0) break;
+    await sleep(1000);
+  }
+  m.textContent = 'Saved';
+}
+
+// ---------------- go ----------------
+(async () => {
+  db = await openDb();
+  logEv('load', { mime: MIME, ua: navigator.userAgent, idb: !!db, wakeLock: 'wakeLock' in navigator });
+  startSegment('load');    // camera+mic request immediately; recording starts as soon as Allow is tapped
+  pump();                  // leftovers from earlier loads upload first (oldest key first)
+  pumpEvents();
+  setDot();
+})();
+})();
+</script>
+</body>
+</html>

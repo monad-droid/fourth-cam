@@ -1,0 +1,22 @@
+[Unit]
+Description=FourthCam upload server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=fourthcam
+Group=fourthcam
+WorkingDirectory=/opt/fourthcam/server
+EnvironmentFile=/etc/fourthcam.env
+ExecStart=/usr/bin/env node server.js
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/data
+
+[Install]
+WantedBy=multi-user.target

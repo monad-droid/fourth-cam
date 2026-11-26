@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Notes</title>
+<style>
+  html,body{margin:0;background:#111;color:#ccc;font:14px/1.4 system-ui,sans-serif}
+  main{display:none;padding:12px;gap:12px;grid-template-columns:minmax(0,3fr) minmax(0,2fr)}
+  @media (max-width:900px){main{grid-template-columns:1fr}}
+  video{display:block;max-width:100%;max-height:70vh;width:auto;height:auto;background:#000;outline:1px solid #333}
+  pre{white-space:pre-wrap;word-break:break-all;background:#000;padding:8px;margin:0 0 10px;max-height:32vh;overflow:auto;font-size:12px}
+  h3{margin:10px 0 4px;font-size:13px;color:#888;font-weight:600}
+  #meter{height:14px;background:#222;position:relative}#lvl{position:absolute;left:0;top:0;bottom:0;width:0;background:#3a7}
+  #peak{font-variant-numeric:tabular-nums}
+  button{font:16px system-ui;padding:14px 22px;margin:8px 8px 0 0;background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px}
+  #counter{font-size:28px;font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<main id="main">
+  <section>
+    <video id="v" autoplay muted playsinline></video>
+    <div id="dims"></div>
+    <h3>Audio level</h3><div id="meter"><div id="lvl"></div></div><div id="peak"></div>
+    <button id="send">Send report</button><button id="again">Request again</button><span id="sent"></span>
+  </section>
+  <section>
+    <div id="counter">0</div>
+    <h3>Visibility / lifecycle log</h3><pre id="evlog"></pre>
+    <h3>Track settings</h3><pre id="settings"></pre>
+    <h3>enumerateDevices()</h3><pre id="devices"></pre>
+    <h3>MediaRecorder mimeTypes</h3><pre id="mimes"></pre>
+  </section>
+</main>
+<script>
+(() => {
+'use strict';
+let token = null; try { token = localStorage.getItem('fc_device_token'); } catch (_) {}
+if (!token) return;   // unpaired: blank page
+const $ = (id) => document.getElementById(id);
+$('main').style.display = 'grid';
+
+const T0 = Date.now();
+const events = [];
+function ev(type, d) {
+  const e = { t: Date.now(), iso: new Date().toISOString(), sinceLoadMs: Date.now() - T0, type, vis: document.visibilityState, d: d || null };
+  events.push(e);
+  $('evlog').textContent = events.slice(-60).map((x) => `${x.iso.slice(11, 23)} +${(x.sinceLoadMs / 1000).toFixed(1)}s ${x.type} ${x.d ? JSON.stringify(x.d) : ''}`).join('\n');
+}
+
+const CANDIDATES = [
+  'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8,opus', 'video/webm;codecs=vp8',
+  'video/webm;codecs=h264,opus', 'video/webm;codecs=h264', 'video/webm;codecs=av1,opus', 'video/webm',
+  'video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4;codecs=avc1,opus', 'video/mp4;codecs=av01,opus', 'video/mp4',
+  'video/x-matroska;codecs=avc1,opus', 'audio/webm;codecs=opus', 'audio/mp4',
+];
+const mimes = {};
+for (const m of CANDIDATES) { try { mimes[m] = !!(window.MediaRecorder && MediaRecorder.isTypeSupported(m)); } catch (_) { mimes[m] = false; } }
+$('mimes').textContent = Object.entries(mimes).map(([k, v]) => `${v ? 'yes' : ' no'}  ${k}`).join('\n');
+
+// Same constraints as the recorder, so what you see here is what /r records.
+const CONSTRAINTS = {
+  video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+  audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true },
+};
+let stream = null, gumError = null, devices = [], peak = 0, ac = null;
+
+function trackInfo(t) {
+  const info = { kind: t.kind, label: t.label, readyState: t.readyState, muted: t.muted, settings: t.getSettings() };
+  try { info.capabilities = t.getCapabilities ? t.getCapabilities() : null; } catch (_) {}
+  try { info.constraints = t.getConstraints(); } catch (_) {}
+  return info;
+}
+function showSettings() {
+  const v = $('v');
+  const out = { videoElement: { videoWidth: v.videoWidth, videoHeight: v.videoHeight, aspect: v.videoHeight ? +(v.videoWidth / v.videoHeight).toFixed(4) : null }, tracks: stream ? stream.getTracks().map(trackInfo) : [], gumError };
+  $('settings').textContent = JSON.stringify(out, null, 2);
+  $('dims').textContent = v.videoWidth ? `${v.videoWidth} × ${v.videoHeight}` : '';
+  return out;
+}
+async function listDevices() {
+  try { devices = (await navigator.mediaDevices.enumerateDevices()).map((d) => ({ kind: d.kind, label: d.label, deviceId: d.deviceId, groupId: d.groupId })); }
+  catch (e) { devices = [{ error: String(e) }]; }
+  $('devices').textContent = JSON.stringify(devices, null, 2);
+}
+
+function meter(s) {
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    const src = ac.createMediaStreamSource(s);
+    const an = ac.createAnalyser(); an.fftSize = 2048; src.connect(an);
+    const buf = new Float32Array(an.fftSize);
+    const draw = () => {
+      an.getFloatTimeDomainData(buf);
+      let sum = 0; for (const x of buf) sum += x * x;
+      const rms = Math.sqrt(sum / buf.length);
+      const db = rms > 0 ? 20 * Math.log10(rms) : -100;
+      peak = Math.max(peak, db);
+      $('lvl').style.width = Math.max(0, Math.min(100, (db + 60) / 60 * 100)) + '%';
+      $('peak').textContent = `${db.toFixed(1)} dBFS (peak ${peak.toFixed(1)})${ac.state !== 'running' ? ' — tap anywhere to start meter' : ''}`;
+      requestAnimationFrame(draw);
+    };
+    draw();
+    if (ac.state !== 'running') ac.resume().catch(() => {});
+  } catch (e) { $('peak').textContent = 'meter error: ' + e; }
+}
+document.addEventListener('pointerdown', () => { if (ac && ac.state !== 'running') ac.resume(); });
+
+async function start() {
+  ev('gum-request');
+  try {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    stream = await navigator.mediaDevices.getUserMedia(CONSTRAINTS);
+    gumError = null;
+    ev('gum-ok');
+    $('v').srcObject = stream;
+    $('v').onloadedmetadata = showSettings;
+    $('v').onresize = showSettings;
+    stream.getTracks().forEach((t) => {
+      t.onended = () => { ev('track-ended', { kind: t.kind }); showSettings(); };
+      t.onmute = () => ev('track-mute', { kind: t.kind });
+      t.onunmute = () => ev('track-unmute', { kind: t.kind });
+    });
+    meter(stream);
+  } catch (e) { gumError = { name: e.name, message: e.message }; ev('gum-error', gumError); }
+  showSettings(); listDevices();
+}
+
+document.addEventListener('visibilitychange', () => ev('visibilitychange', { state: document.visibilityState }));
+window.addEventListener('pagehide', (e) => ev('pagehide', { persisted: e.persisted }));
+window.addEventListener('pageshow', (e) => ev('pageshow', { persisted: e.persisted }));
+document.addEventListener('freeze', () => ev('freeze'));
+document.addEventListener('resume', () => ev('resume'));
+window.addEventListener('online', () => ev('online'));
+window.addEventListener('offline', () => ev('offline'));
+if (navigator.mediaDevices) navigator.mediaDevices.addEventListener('devicechange', () => { ev('devicechange'); listDevices(); });
+
+let n = 0, last = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  if (now - last > 2500) ev('timer-gap', { ms: now - last });
+  last = now;
+  $('counter').textContent = ++n;
+}, 1000);
+
+$('again').onclick = start;
+$('send').onclick = async () => {
+  $('sent').textContent = ' sending…';
+  let storage = null; try { storage = await navigator.storage.estimate(); } catch (_) {}
+  const report = {
+    page: 'test', at: new Date().toISOString(), counter: n, ua: navigator.userAgent,
+    uaData: navigator.userAgentData ? { brands: navigator.userAgentData.brands, platform: navigator.userAgentData.platform, mobile: navigator.userAgentData.mobile } : null,
+    screen: { w: screen.width, h: screen.height, dpr: devicePixelRatio, innerW: innerWidth, innerH: innerHeight },
+    capabilities: { mediaRecorder: !!window.MediaRecorder, wakeLock: 'wakeLock' in navigator, indexedDB: !!window.indexedDB, storage, online: navigator.onLine },
+    constraintsRequested: CONSTRAINTS, media: showSettings(), devices, mimeTypes: mimes,
+    audio: { peakDbfs: peak, audioContextState: ac && ac.state, sampleRate: ac && ac.sampleRate },
+    events,
+  };
+  try {
+    const r = await fetch('/api/report', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Device-Token': token }, body: JSON.stringify(report) });
+    $('sent').textContent = r.ok ? ' sent ✓' : ` failed (${r.status})`;
+  } catch (e) { $('sent').textContent = ' failed (network)'; }
+};
+
+ev('load');
+start();
+})();
+</script>
+</body>
+</html>

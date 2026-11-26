@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Notes</title>
+<style>html,body{margin:0;height:100%;background:#f7f6f2;color:#333;font:18px system-ui,sans-serif}#m{padding:28px}</style>
+</head>
+<body>
+<div id="m"></div>
+<script>
+(async () => {
+  const m = document.getElementById('m');
+  const code = new URLSearchParams(location.search).get('code');
+  history.replaceState(null, '', '/pair');   // don't leave the code in history
+  if (!code) { m.textContent = ''; return; }
+  try {
+    const r = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.token) { m.textContent = 'Code invalid or expired.'; return; }
+    localStorage.setItem('fc_device_token', j.token);
+    m.textContent = localStorage.getItem('fc_device_token') === j.token ? 'Paired.' : 'Could not store on this browser.';
+  } catch (e) { m.textContent = 'No connection. Try again.'; }
+})();
+</script>
+</body>
+</html>

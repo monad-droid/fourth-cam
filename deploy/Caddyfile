@@ -1,0 +1,17 @@
+# Add to /etc/caddy/Caddyfile (or import this file), then: systemctl reload caddy
+# Caddy obtains and renews Let's Encrypt certificates for every name below automatically.
+
+fourthcam.com {
+	request_body {
+		max_size 30MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	reverse_proxy 127.0.0.1:8787
+}
+
+www.fourthcam.com, 4thcam.com, www.4thcam.com {
+	redir https://fourthcam.com{uri} permanent
+}
