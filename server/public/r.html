@@ -46,6 +46,7 @@ const MIMES = [
   'video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4',
 ];
 const MIME = (window.MediaRecorder && MIMES.find((m) => MediaRecorder.isTypeSupported(m))) || '';
+const AUDIO_MIME = (window.MediaRecorder && ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find((m) => MediaRecorder.isTypeSupported(m))) || '';
 const rnd = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
 // Session id starts with a UTC timestamp so leftover sessions sort (and upload) oldest-first.
 const SID = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z') + '-' + rnd(6);
@@ -199,7 +200,7 @@ async function pump() {
 
 // ---------------- recording ----------------
 let seq = 0, seg = -1, stream = null, rec = null;
-let recording = false, starting = false, userStopped = false, pendingSaves = 0;
+let recording = false, starting = false, userStopped = false, pendingSaves = 0, audioOnly = false;
 let retryDelay = 3000, retryTimer = null;
 
 async function saveChunk(segNo, mime, blob) {
@@ -228,7 +229,14 @@ async function startSegment(why) {
   logEv('gum-request', { why });
   try {
     if (!window.MediaRecorder) throw new Error('MediaRecorder unsupported');
-    const s = await navigator.mediaDevices.getUserMedia(CONSTRAINTS);
+    let s;
+    try { s = await navigator.mediaDevices.getUserMedia(CONSTRAINTS); }
+    catch (e) {
+      // No usable camera (e.g. the browser exposes only a mic): record audio rather than nothing.
+      if (!['NotFoundError', 'OverconstrainedError', 'NotReadableError'].includes(e.name)) throw e;
+      logEv('gum-error', { name: e.name, msg: e.message, fallback: 'audio-only' });
+      s = await navigator.mediaDevices.getUserMedia({ audio: CONSTRAINTS.audio });
+    }
     if (userStopped) { s.getTracks().forEach((t) => t.stop()); return; }
     stream = s; seg++; recording = true; retryDelay = 3000;
     const mySeg = seg;
@@ -237,14 +245,16 @@ async function startSegment(why) {
       tr.addEventListener('mute', () => logEv('track-mute', { kind: tr.kind }));
       tr.addEventListener('unmute', () => logEv('track-unmute', { kind: tr.kind }));
     });
-    const r = new MediaRecorder(s, MIME ? { mimeType: MIME } : undefined);
+    audioOnly = s.getVideoTracks().length === 0;
+    const want = audioOnly ? AUDIO_MIME : MIME;
+    const r = new MediaRecorder(s, want ? { mimeType: want } : undefined);
     rec = r;
-    r.ondataavailable = (e) => { if (e.data && e.data.size) saveChunk(mySeg, r.mimeType || MIME || e.data.type, e.data); };
+    r.ondataavailable = (e) => { if (e.data && e.data.size) saveChunk(mySeg, r.mimeType || want || e.data.type, e.data); };
     r.onerror = (e) => { logEv('recorder-error', { seg: mySeg, e: String(e.error || e) }); endSegment('recorder-error'); };
     r.onstop = () => logEv('recorder-stop', { seg: mySeg });
     r.start(TIMESLICE);
     const vt = s.getVideoTracks()[0], at = s.getAudioTracks()[0];
-    logEv('segment-start', { seg: mySeg, why, mime: r.mimeType || MIME, video: vt && vt.getSettings(), audio: at && at.getSettings(), label: vt && vt.label });
+    logEv('segment-start', { seg: mySeg, why, audioOnly, mime: r.mimeType || want, video: vt && vt.getSettings(), audio: at && at.getSettings(), label: vt && vt.label });
     wakeLock();
   } catch (e) {
     logEv('gum-error', { name: e.name, msg: e.message });
@@ -303,7 +313,13 @@ document.addEventListener('freeze', () => { logEv('freeze', null, true); try { i
 document.addEventListener('resume', () => { logEv('resume'); kick(); if (!recording) startSegment('resume'); });
 window.addEventListener('online', () => { logEv('online'); backoff = 0; kick(); pumpEvents(); });
 window.addEventListener('offline', () => logEv('offline'));
-if (navigator.mediaDevices) navigator.mediaDevices.addEventListener('devicechange', () => { logEv('devicechange'); if (!recording) startSegment('devicechange'); });
+if (navigator.mediaDevices) navigator.mediaDevices.addEventListener('devicechange', async () => {
+  let kinds = [];
+  try { kinds = (await navigator.mediaDevices.enumerateDevices()).map((d) => d.kind); } catch (_) {}
+  logEv('devicechange', { kinds });
+  if (!recording) startSegment('devicechange');
+  else if (audioOnly && kinds.includes('videoinput')) endSegment('camera-appeared');   // restarts with video
+});
 
 // ---------------- clock + throttling detector ----------------
 let lastTick = Date.now();

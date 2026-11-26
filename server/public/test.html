@@ -65,7 +65,7 @@ const CONSTRAINTS = {
   video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
   audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true },
 };
-let stream = null, gumError = null, devices = [], peak = 0, ac = null;
+let stream = null, gumError = null, devices = [], peak = -100, ac = null;
 
 function trackInfo(t) {
   const info = { kind: t.kind, label: t.label, readyState: t.readyState, muted: t.muted, settings: t.getSettings() };
@@ -112,9 +112,15 @@ async function start() {
   ev('gum-request');
   try {
     if (stream) stream.getTracks().forEach((t) => t.stop());
-    stream = await navigator.mediaDevices.getUserMedia(CONSTRAINTS);
     gumError = null;
-    ev('gum-ok');
+    try { stream = await navigator.mediaDevices.getUserMedia(CONSTRAINTS); }
+    catch (e) {
+      gumError = { name: e.name, message: e.message };
+      ev('gum-error', gumError);
+      ev('gum-request', { audioOnly: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: CONSTRAINTS.audio });   // so the mic can still be checked
+    }
+    ev('gum-ok', { video: stream.getVideoTracks().length, audio: stream.getAudioTracks().length });
     $('v').srcObject = stream;
     $('v').onloadedmetadata = showSettings;
     $('v').onresize = showSettings;
@@ -124,7 +130,7 @@ async function start() {
       t.onunmute = () => ev('track-unmute', { kind: t.kind });
     });
     meter(stream);
-  } catch (e) { gumError = { name: e.name, message: e.message }; ev('gum-error', gumError); }
+  } catch (e) { gumError = { ...(gumError || {}), audioOnly: { name: e.name, message: e.message } }; ev('gum-error', { audioOnly: true, name: e.name, message: e.message }); }
   showSettings(); listDevices();
 }
 
