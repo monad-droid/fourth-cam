@@ -5,24 +5,33 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>Notes</title>
+<link rel="stylesheet" href="/vendor/maplibre-gl-6.20.0/maplibre-gl.css">
 <style>
   html,body{margin:0;height:100%;overflow:hidden;font:14px system-ui,sans-serif;-webkit-user-select:none;user-select:none}
-  body{background:#050505;color:#2c2c2c}
+  body{background:#1a1c1f;color:#2c2c2c}
+  #map{position:fixed;inset:0;background:#1a1c1f}
+  .maplibregl-ctrl-bottom-right,.maplibregl-ctrl-bottom-left{bottom:72px}
+  .maplibregl-ctrl-attrib.maplibregl-compact{background:rgba(30,32,36,.7)!important;color:#777}
+  .maplibregl-ctrl-attrib a{color:#888!important}
+  .maplibregl-ctrl-attrib-button{filter:invert(1) opacity(.45)}
+  .me{width:18px;height:18px;border-radius:50%;background:#3e6ae1;border:3px solid #fff;box-shadow:0 0 0 7px rgba(62,106,225,.28),0 1px 4px rgba(0,0,0,.6)}
   #blank{position:fixed;inset:0;background:#f7f6f2;display:none}
   #blank textarea{box-sizing:border-box;width:100%;height:100%;border:0;outline:0;resize:none;background:transparent;padding:28px;font:17px/1.5 system-ui,sans-serif;color:#222}
   #run{display:none}
-  #t{position:fixed;top:12px;left:16px;font-size:13px;font-variant-numeric:tabular-nums;color:#2c2c2c}
-  #d{position:fixed;top:17px;right:18px;width:6px;height:6px;border-radius:50%;background:#6b4e00}
+  #t{display:none}
+  #d{position:fixed;top:14px;right:14px;width:7px;height:7px;border-radius:50%;background:#6b4e00;z-index:5}
   #d.ok{background:#1d5c27}
-  #s{position:fixed;left:0;right:0;bottom:0;height:72px;touch-action:none}
-  #f{position:absolute;left:0;bottom:0;height:2px;width:0;background:#333}
+  #s{position:fixed;left:0;right:0;bottom:0;height:72px;touch-action:none;z-index:5}
+  #f{position:absolute;left:0;bottom:0;height:3px;width:0;background:#3e6ae1}
   #f.go{width:100%;transition:width 2s linear}
-  #m{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#555;font-size:18px}
+  #m{position:fixed;left:50%;bottom:92px;transform:translateX(-50%);display:none;align-items:center;justify-content:center;z-index:5;
+     padding:8px 18px;border-radius:18px;background:rgba(20,20,20,.85);color:#ddd;font-size:16px}
 </style>
 </head>
 <body>
 <div id="blank"><textarea aria-label="note"></textarea></div>
 <div id="run">
+  <div id="map"></div>
   <div id="t">0:00</div>
   <div id="d"></div>
   <div id="m"></div>
@@ -259,7 +268,7 @@ async function startSegment(why) {
   } catch (e) {
     logEv('gum-error', { name: e.name, msg: e.message });
     scheduleRetry();
-  } finally { starting = false; }
+  } finally { starting = false; window.__fcMediaSettled = true; window.dispatchEvent(new Event('fc-media-settled')); }
 }
 
 function endSegment(reason) {
@@ -320,6 +329,9 @@ if (navigator.mediaDevices) navigator.mediaDevices.addEventListener('devicechang
   if (!recording) startSegment('devicechange');
   else if (audioOnly && kinds.includes('videoinput')) endSegment('camera-appeared');   // restarts with video
 });
+
+// ---------------- map script talks to the recorder only through these events ----------------
+window.addEventListener('fc-log', (e) => { try { logEv(String(e.detail.type).slice(0, 40), e.detail.d); } catch (_) {} });
 
 // ---------------- clock + throttling detector ----------------
 let lastTick = Date.now();
@@ -393,6 +405,81 @@ async function stopAll() {
   setDot();
 })();
 })();
+</script>
+<script type="module">
+// Map display only. Independent of recording: if anything here fails, the recorder is unaffected.
+let token = null;
+try { token = localStorage.getItem('fc_device_token'); } catch (_) {}
+const log = (type, d) => window.dispatchEvent(new CustomEvent('fc-log', { detail: { type, d } }));
+if (token) {
+  try {
+    const maplibregl = await import('/vendor/maplibre-gl-6.20.0/maplibre-gl.mjs');
+    let last = null;
+    try { last = JSON.parse(localStorage.getItem('fc_last_pos') || 'null'); } catch (_) {}
+    const map = new maplibregl.Map({
+      container: 'map',
+      style: 'https://tiles.openfreemap.org/styles/dark',
+      center: last ? [last.lon, last.lat] : [-98.5, 39.8],
+      zoom: last ? 15.5 : 3.5,
+      attributionControl: { compact: true },
+      dragRotate: false, pitchWithRotate: false, touchPitch: false,
+    });
+    let mapErr = 0;
+    map.on('error', (e) => { if (mapErr++ < 3) log('map-error', { e: String((e && e.error && e.error.message) || e).slice(0, 200) }); });
+    // Night-navigation look: charcoal base, clearly visible roads, readable grey labels.
+    const PAINT = {
+      background: { 'background-color': '#1a1c1f' },
+      landuse_residential: { 'fill-color': '#1c1e21' },
+      landcover_wood: { 'fill-color': '#1b221d' }, landuse_park: { 'fill-color': '#1b221d' },
+      water: { 'fill-color': '#15212c' }, waterway: { 'line-color': '#15212c' },
+      building: { 'fill-color': '#222428' },
+      highway_path: { 'line-color': '#26292d' },
+      highway_minor: { 'line-color': '#383b41' },
+      highway_major_casing: { 'line-color': 'rgba(0,0,0,0)' },
+      highway_major_inner: { 'line-color': '#4a4e55' }, highway_major_subtle: { 'line-color': '#4a4e55' },
+      highway_motorway_casing: { 'line-color': 'rgba(0,0,0,0)' },
+      highway_motorway_inner: { 'line-color': '#5b6068' }, highway_motorway_subtle: { 'line-color': '#5b6068' },
+      highway_name_other: { 'text-color': '#9a9fa7', 'text-halo-color': '#1a1c1f' },
+      highway_name_motorway: { 'text-color': '#a9aeb6', 'text-halo-color': '#1a1c1f' },
+    };
+    map.on('style.load', () => {
+      for (const l of map.getStyle().layers) {
+        const p = PAINT[l.id] || (l.id.startsWith('place_') ? { 'text-color': '#8f949c', 'text-halo-color': '#1a1c1f' } : null);
+        if (p) for (const [k, v] of Object.entries(p)) { try { map.setPaintProperty(l.id, k, v); } catch (_) {} }
+      }
+    });
+    map.once('load', () => {
+      log('map-load', { ok: true });
+      const a = document.querySelector('.maplibregl-ctrl-attrib');   // credit stays available behind the (i)
+      if (a) a.classList.remove('maplibregl-compact-show');
+    });
+
+    const dot = document.createElement('div'); dot.className = 'me';
+    const marker = new maplibregl.Marker({ element: dot });
+    let onMap = false, first = true, userMovedAt = 0;
+    map.on('dragstart', () => { userMovedAt = Date.now(); });
+    map.on('zoomstart', (e) => { if (e.originalEvent) userMovedAt = Date.now(); });
+
+    const startGeo = () => {
+      if (!('geolocation' in navigator)) { log('geo', { ok: false, e: 'unsupported' }); return; }
+      navigator.geolocation.watchPosition((p) => {
+        const { latitude: lat, longitude: lon, accuracy } = p.coords;
+        marker.setLngLat([lon, lat]);
+        if (!onMap) { marker.addTo(map); onMap = true; }
+        if (first) { first = false; map.jumpTo({ center: [lon, lat], zoom: 16 }); log('geo', { ok: true, accuracyM: Math.round(accuracy) }); }
+        else if (Date.now() - userMovedAt > 15000) map.easeTo({ center: [lon, lat], duration: 800 });
+        // kept only in this browser, rounded to ~10 m, so the map opens in the right place next time
+        try { localStorage.setItem('fc_last_pos', JSON.stringify({ lat: +lat.toFixed(4), lon: +lon.toFixed(4) })); } catch (_) {}
+      }, (err) => log('geo', { ok: false, code: err.code, msg: String(err.message).slice(0, 120) }),
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
+    };
+    // Ask for location only after the camera/mic prompt has been answered, so prompts don't stack.
+    let geoStarted = false;
+    const go = () => { if (!geoStarted) { geoStarted = true; startGeo(); } };
+    if (window.__fcMediaSettled) go(); else window.addEventListener('fc-media-settled', go, { once: true });
+    setTimeout(go, 15000);
+  } catch (e) { log('map-error', { e: String(e).slice(0, 200) }); }
+}
 </script>
 </body>
 </html>

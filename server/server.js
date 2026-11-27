@@ -81,11 +81,17 @@ app.use((req, res, next) => {
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
     'Permissions-Policy': 'camera=(self), microphone=(self)',
-    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; media-src 'self' blob: mediastream:; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob: mediastream:; img-src 'self' data: blob: https://tiles.openfreemap.org; connect-src 'self' https://tiles.openfreemap.org; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     'Cache-Control': 'no-store',
   });
   next();
 });
+
+// ---- vendored map library (versioned path, so it can be cached for a long time) ----
+app.use('/vendor', express.static(path.join(PUBLIC, 'vendor'), {
+  fallthrough: false, index: false,
+  setHeaders: (res) => res.set('Cache-Control', 'public, max-age=31536000, immutable'),
+}));
 
 // ---- pages ----
 const page = (f) => (req, res) => res.sendFile(path.join(PUBLIC, f));

@@ -8,7 +8,8 @@ server/
   lib/store.js       data paths, device tokens, pairing codes (shared)
   admin.js           CLI: one-time pairing codes, device list
   export.js          CLI: verify hashes, concatenate a session, export MP4, gap report
-  public/r.html      recorder (single file, no framework)
+  public/r.html      recorder: live dark map on screen, recording underneath
+  public/vendor/     MapLibre GL 6.20.0 (BSD-3, served from this server)
   public/test.html   diagnostics
   public/pair.html   pairing
   public/index.html  blank page at /
@@ -145,6 +146,8 @@ Revoke a device: edit `/data/_auth/devices.json` and add `"revoked": true` to th
 A session belongs to the device that created it, so other devices get 403. 30 failed auth attempts per IP in 15 minutes block that IP with 429 for the rest of the window. There's a general cap of 1500 API requests per minute per IP, set high so a backlog can flush quickly. Logging covers errors, auth failures, pairing and rate-limit hits only. Caddy access logs are off.
 
 ## 5. Behaviour and known limits
+
+**Screen:** /r shows a dark live map (MapLibre + OpenFreeMap data) centred on the car's location, with a tiny status dot top-right. The map is display only and runs separately from the recorder: if it fails (no signal, no WebGL, location denied) recording is unaffected. Location is requested after the camera/mic prompt is answered (one extra Allow). The last position is kept only in the car's browser (rounded to ~10 m) so the map opens in the right place; coordinates are not sent to the server. OpenFreeMap, a free third-party service, receives map-tile requests and so sees the approximate area being viewed.
 
 What was tested here (headless Chromium with a fake camera and mic): pairing; unpaired /r showing an inert notes screen; recording; going offline and queuing in IndexedDB; closing the page while offline, then reopening /r, which uploads the leftovers first; a track ending followed by an automatic new segment in the same session; a short press not stopping but a 2 s hold stopping, followed by "Saved"; /test report; export with hash check; write-once/409/dup/hash-mismatch; rate limits. **None of it has run on a Tesla.** The in-car checklist is the real test.
 
