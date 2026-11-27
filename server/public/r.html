@@ -455,8 +455,12 @@ if (token) {
     });
 
     const dot = document.createElement('div'); dot.className = 'me';
-    const marker = new maplibregl.Marker({ element: dot });
-    let onMap = false, first = true, userMovedAt = 0;
+    const marker = new maplibregl.Marker({ element: dot, subpixelPositioning: true });   // no pixel snapping while the map moves
+    let onMap = false, first = true, userMovedAt = 0, shown = null;
+    const distM = (a, b) => {   // metres between [lon,lat] points (equirectangular; fine at these distances)
+      const k = Math.PI / 180, x = (b[0] - a[0]) * k * Math.cos((a[1] + b[1]) / 2 * k), y = (b[1] - a[1]) * k;
+      return Math.hypot(x, y) * 6371000;
+    };
     map.on('dragstart', () => { userMovedAt = Date.now(); });
     map.on('zoomstart', (e) => { if (e.originalEvent) userMovedAt = Date.now(); });
 
@@ -464,10 +468,13 @@ if (token) {
       if (!('geolocation' in navigator)) { log('geo', { ok: false, e: 'unsupported' }); return; }
       navigator.geolocation.watchPosition((p) => {
         const { latitude: lat, longitude: lon, accuracy } = p.coords;
-        marker.setLngLat([lon, lat]);
+        // Parked GPS wanders a few metres; ignore moves smaller than the fix's own uncertainty.
+        if (shown && distM(shown, [lon, lat]) < Math.max(6, Math.min(accuracy || 0, 40) * 0.7)) return;
+        shown = [lon, lat];
+        marker.setLngLat(shown);
         if (!onMap) { marker.addTo(map); onMap = true; }
         if (first) { first = false; map.jumpTo({ center: [lon, lat], zoom: 16 }); log('geo', { ok: true, accuracyM: Math.round(accuracy) }); }
-        else if (Date.now() - userMovedAt > 15000) map.easeTo({ center: [lon, lat], duration: 800 });
+        else if (Date.now() - userMovedAt > 15000 && distM(map.getCenter().toArray(), shown) > 25) map.easeTo({ center: shown, duration: 800 });
         // kept only in this browser, rounded to ~10 m, so the map opens in the right place next time
         try { localStorage.setItem('fc_last_pos', JSON.stringify({ lat: +lat.toFixed(4), lon: +lon.toFixed(4) })); } catch (_) {}
       }, (err) => log('geo', { ok: false, code: err.code, msg: String(err.message).slice(0, 120) }),
