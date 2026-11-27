@@ -202,6 +202,18 @@ $('probe').onclick = async () => {
       await tryApply('zoom max', t, { advanced: [{ zoom: caps.zoom.max }] });
     }
     if (caps.pan) await tryApply('pan min', t, { advanced: [{ pan: caps.pan.min }] });
+    // colour / exposure controls, only if the camera reports them
+    const present = ['whiteBalanceMode', 'colorTemperature', 'saturation', 'exposureMode', 'brightness', 'contrast'].filter((k) => caps[k] !== undefined);
+    ev('probe-controls', { present });
+    if (caps.whiteBalanceMode && caps.whiteBalanceMode.includes('continuous')) await tryApply('white balance auto', t, { advanced: [{ whiteBalanceMode: 'continuous' }] });
+    if (caps.saturation) await tryApply('saturation max', t, { advanced: [{ saturation: caps.saturation.max }] });
+    if (caps.colorTemperature) {
+      if (caps.whiteBalanceMode && caps.whiteBalanceMode.includes('manual')) await tryApply('white balance manual', t, { advanced: [{ whiteBalanceMode: 'manual' }] });
+      await tryApply('colour temp min', t, { advanced: [{ colorTemperature: caps.colorTemperature.min }] });
+      await tryApply('colour temp max', t, { advanced: [{ colorTemperature: caps.colorTemperature.max }] });
+    }
+    if (caps.exposureMode && caps.exposureMode.includes('continuous')) await tryApply('exposure auto', t, { advanced: [{ exposureMode: 'continuous' }] });
+    $('probestatus').dataset.controls = present.join(', ') || 'none';
     if (caps.tilt) await tryApply('tilt min', t, { advanced: [{ tilt: caps.tilt.min }] });
     await listDevices();
     const cams = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
@@ -215,7 +227,7 @@ $('probe').onclick = async () => {
         } catch (e) { probes.push({ name: `camera ${d.label}`, error: `${e.name}: ${e.message}` }); }
       }
     }
-    $('probestatus').textContent = `done: ${probes.length} modes, ${cams.length} camera(s) listed. Tap Send report.`;
+    $('probestatus').textContent = `done: ${probes.length} modes, ${cams.length} camera(s) listed, colour/exposure controls: ${$('probestatus').dataset.controls}. Tap Send report.`;
   } catch (e) { $('probestatus').textContent = `probe failed: ${e.name}: ${e.message}`; ev('probe-error', { e: e.name }); }
   showSettings();
 };
