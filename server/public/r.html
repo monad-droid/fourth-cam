@@ -333,9 +333,22 @@ setInterval(() => {
   $('t').textContent = h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
 }, 1000);
 
+const strip = $('s'), fill = $('f');
+// ---------------- full screen: one tap anywhere above the stop strip ----------------
+// Browsers only allow this from a tap. Whether Tesla honours it for ordinary sites is untested;
+// the result is logged either way.
+document.addEventListener('pointerup', (e) => {
+  if (userStopped || document.fullscreenElement || strip.contains(e.target)) return;
+  const el = document.documentElement;
+  if (!el.requestFullscreen) { logEv('fullscreen', { ok: false, e: 'unsupported' }); return; }
+  el.requestFullscreen({ navigationUI: 'hide' })
+    .then(() => logEv('fullscreen', { ok: true }))
+    .catch((err) => logEv('fullscreen', { ok: false, e: err.name, msg: err.message }));
+});
+document.addEventListener('fullscreenchange', () => logEv('fullscreenchange', { on: !!document.fullscreenElement }));
+
 // ---------------- stop: press and hold 2 s ----------------
 let holdTimer = null;
-const strip = $('s'), fill = $('f');
 function holdCancel() { clearTimeout(holdTimer); holdTimer = null; fill.className = ''; }
 strip.addEventListener('pointerdown', (e) => {
   if (userStopped) return;
