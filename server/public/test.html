@@ -15,6 +15,7 @@
   #meter{height:14px;background:#222;position:relative}#lvl{position:absolute;left:0;top:0;bottom:0;width:0;background:#3a7}
   #peak{font-variant-numeric:tabular-nums}
   button{font:16px system-ui;padding:14px 22px;margin:8px 8px 0 0;background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px}
+  #shots{display:flex;flex-wrap:wrap;gap:10px}#shots figure{margin:0;font-size:11px;max-width:330px}#shots img{width:320px;display:block;background:#000}
   #counter{font-size:28px;font-variant-numeric:tabular-nums}
 </style>
 </head>
@@ -24,7 +25,7 @@
     <video id="v" autoplay muted playsinline></video>
     <div id="dims"></div>
     <h3>Audio level</h3><div id="meter"><div id="lvl"></div></div><div id="peak"></div>
-    <button id="send">Send report</button><button id="again">Request again</button><span id="sent"></span>
+    <button id="send">Send report</button><button id="again">Request again</button><button id="probe">Probe camera</button><span id="sent"></span>
   </section>
   <section>
     <div id="counter">0</div>
@@ -32,6 +33,9 @@
     <h3>Track settings</h3><pre id="settings"></pre>
     <h3>enumerateDevices()</h3><pre id="devices"></pre>
     <h3>MediaRecorder mimeTypes</h3><pre id="mimes"></pre>
+  </section>
+  <section style="grid-column:1/-1">
+    <h3>Camera probe (field of view per mode)</h3><div id="probestatus"></div><div id="shots"></div>
   </section>
 </main>
 <script>
@@ -152,6 +156,69 @@ setInterval(() => {
 }, 1000);
 
 $('again').onclick = start;
+
+// ---- camera probe: one getUserMedia (asks for pan/tilt/zoom too), then applyConstraints per mode
+// (no extra permission prompts), plus one request per extra camera if more than one is listed.
+const probes = [];
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+function snap() {
+  const v = $('v'); if (!v.videoWidth) return null;
+  const c = document.createElement('canvas'); c.width = 320; c.height = Math.round(320 * v.videoHeight / v.videoWidth);
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.6);
+}
+async function record(name, track) {
+  await wait(1200);
+  const v = $('v');
+  const p = { name, settings: track.getSettings(), videoWidth: v.videoWidth, videoHeight: v.videoHeight, shot: snap() };
+  try { p.capabilities = track.getCapabilities(); } catch (_) {}
+  probes.push(p);
+  const f = document.createElement('figure');
+  f.innerHTML = `<img><figcaption></figcaption>`;
+  if (p.shot) f.querySelector('img').src = p.shot;
+  f.querySelector('figcaption').textContent = `${name}: ${p.videoWidth}x${p.videoHeight}` + (p.settings.zoom !== undefined ? ` zoom=${p.settings.zoom}` : '');
+  $('shots').appendChild(f);
+  ev('probe', { name, w: p.videoWidth, h: p.videoHeight, zoom: p.settings.zoom });
+}
+async function tryApply(name, track, c) {
+  try { await track.applyConstraints(c); await record(name, track); }
+  catch (e) { probes.push({ name, error: `${e.name}: ${e.message}` }); ev('probe-error', { name, e: e.name }); }
+}
+$('probe').onclick = async () => {
+  $('probestatus').textContent = 'probing… (tap Allow if asked)'; $('shots').textContent = ''; probes.length = 0;
+  try {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    stream = await navigator.mediaDevices.getUserMedia({ video: { pan: true, tilt: true, zoom: true }, audio: false });
+    $('v').srcObject = stream;
+    const t = stream.getVideoTracks()[0];
+    await record('browser default', t);
+    const caps = t.getCapabilities ? t.getCapabilities() : {};
+    await tryApply('native (no resize)', t, { resizeMode: 'none' });
+    await tryApply('4:3 largest', t, { aspectRatio: { exact: 4 / 3 }, width: { ideal: 4096 } });
+    await tryApply('16:9 largest', t, { aspectRatio: { exact: 16 / 9 }, width: { ideal: 4096 } });
+    if (caps.width && caps.height) await tryApply('max width x max height', t, { width: { exact: caps.width.max }, height: { exact: caps.height.max } });
+    if (caps.zoom) {
+      await tryApply('zoom min', t, { advanced: [{ zoom: caps.zoom.min }] });
+      await tryApply('zoom max', t, { advanced: [{ zoom: caps.zoom.max }] });
+    }
+    if (caps.pan) await tryApply('pan min', t, { advanced: [{ pan: caps.pan.min }] });
+    if (caps.tilt) await tryApply('tilt min', t, { advanced: [{ tilt: caps.tilt.min }] });
+    await listDevices();
+    const cams = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
+    if (cams.length > 1) {
+      for (const d of cams) {
+        stream.getTracks().forEach((x) => x.stop());
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: d.deviceId }, resizeMode: 'none' } });
+          $('v').srcObject = stream;
+          await record(`camera "${d.label || d.deviceId.slice(0, 8)}"`, stream.getVideoTracks()[0]);
+        } catch (e) { probes.push({ name: `camera ${d.label}`, error: `${e.name}: ${e.message}` }); }
+      }
+    }
+    $('probestatus').textContent = `done: ${probes.length} modes, ${cams.length} camera(s) listed. Tap Send report.`;
+  } catch (e) { $('probestatus').textContent = `probe failed: ${e.name}: ${e.message}`; ev('probe-error', { e: e.name }); }
+  showSettings();
+};
 $('send').onclick = async () => {
   $('sent').textContent = ' sending…';
   let storage = null; try { storage = await navigator.storage.estimate(); } catch (_) {}
@@ -160,7 +227,7 @@ $('send').onclick = async () => {
     uaData: navigator.userAgentData ? { brands: navigator.userAgentData.brands, platform: navigator.userAgentData.platform, mobile: navigator.userAgentData.mobile } : null,
     screen: { w: screen.width, h: screen.height, dpr: devicePixelRatio, innerW: innerWidth, innerH: innerHeight },
     capabilities: { mediaRecorder: !!window.MediaRecorder, wakeLock: 'wakeLock' in navigator, indexedDB: !!window.indexedDB, storage, online: navigator.onLine },
-    constraintsRequested: CONSTRAINTS, media: showSettings(), devices, mimeTypes: mimes,
+    constraintsRequested: CONSTRAINTS, media: showSettings(), probes, devices, mimeTypes: mimes,
     audio: { peakDbfs: peak, audioContextState: ac && ac.state, sampleRate: ac && ac.sampleRate },
     events,
   };
