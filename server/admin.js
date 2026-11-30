@@ -3,11 +3,13 @@
 // Run on the server as the service user, e.g.:
 //   sudo -u fourthcam node /opt/fourthcam/server/admin.js <command>
 //
-//   account-create "<name>"              new viewer account; prints its login key (shown once)
+//   account-create "<name>" [hours]      new account; prints a one-time setup link (default 72 h).
+//                                        The person opening it receives their login key; you never see it.
+//   setup-link <accountId> [hours]       re-issue a setup link (e.g. the first one expired unused)
 //   accounts                             list accounts and their devices
 //   pair-code [minutes] [--account ID]   one-time car pairing code (default 15 min, max 1440)
 //   assign-device <deviceId> <accountId> move an existing car/profile to an account
-//   reset-key <accountId>                new login key; signs that account out everywhere
+//   reset-key <accountId> [hours]        lost/exposed key: old key stops now, signed out everywhere, new setup link
 //   devices                              list paired cars/profiles
 //   trash                                recordings deleted by users (erased after TRASH_DAYS, default 7)
 //   restore <sessionId>                  bring a deleted recording back
@@ -24,16 +26,18 @@ const devices = () => S.readJson(S.DEVICES_FILE, []);
 
 if (cmd === 'account-create') {
   const name = args[1];
-  if (!name) die('usage: account-create "<name>"');
-  const a = S.newAccount(name);
+  if (!name) die('usage: account-create "<name>" [hours]');
+  const hours = Math.max(1, Math.min(Number(args[2]) || 72, 24 * 14));
+  const a = S.newAccount(name, hours);
   console.log(`Account ${a.id} (${name})`);
-  console.log(`Login key: ${a.key}`);
-  console.log(`Viewer: ${BASE}/v   (the key is shown only now; store it somewhere safe)`);
+  console.log(`Setup link (one use, expires in ${hours} h): ${BASE}/v?setup=${a.setup}`);
+  console.log('Send it to them. Opening it shows them their login key once; it is never shown to you.');
 } else if (cmd === 'accounts') {
   const ds = devices();
   for (const a of accounts()) {
     const mine = ds.filter((d) => d.accountId === a.id);
-    console.log(`${a.id}  ${a.name}  created ${a.createdAt}  devices: ${mine.map((d) => d.id).join(', ') || 'none'}`);
+    const st = a.keyHash ? 'key set' : (a.setupExpiresAt > Date.now() ? 'waiting for setup' : 'no key: setup link expired, run setup-link');
+    console.log(`${a.id}  ${a.name}  (${st})  devices: ${mine.map((d) => d.id).join(', ') || 'none'}`);
   }
   const loose = ds.filter((d) => !d.accountId);
   if (loose.length) console.log(`unassigned devices: ${loose.map((d) => d.id).join(', ')}  (use assign-device)`);
@@ -54,9 +58,20 @@ if (cmd === 'account-create') {
   console.log(S.assignDevice(dev, acct) ? `${dev} -> ${acct}` : `no such device: ${dev}`);
 } else if (cmd === 'reset-key') {
   const acct = args[1];
-  if (!acct) die('usage: reset-key <accountId>');
-  const key = S.resetAccountKey(acct);
-  console.log(key ? `New login key for ${acct}: ${key}` : `no such account: ${acct}`);
+  if (!acct) die('usage: reset-key <accountId> [hours]');
+  const hours = Math.max(1, Math.min(Number(args[2]) || 72, 24 * 14));
+  const code = S.resetAccountKey(acct, hours);
+  if (!code) die(`no such account: ${acct}`);
+  console.log(`Old key for ${acct} no longer works; all its logins are signed out.`);
+  console.log(`New setup link (one use, expires in ${hours} h): ${BASE}/v?setup=${code}`);
+} else if (cmd === 'setup-link') {
+  const acct = args[1];
+  if (!acct) die('usage: setup-link <accountId> [hours]');
+  const hours = Math.max(1, Math.min(Number(args[2]) || 72, 24 * 14));
+  const code = S.issueSetup(acct, hours);
+  if (!code) die(`no such account: ${acct}`);
+  console.log(`Setup link (one use, expires in ${hours} h): ${BASE}/v?setup=${code}`);
+  console.log('Note: if they already set a key, opening this replaces it and signs them out elsewhere.');
 } else if (cmd === 'devices') {
   for (const d of devices()) console.log(d.id, d.createdAt, d.accountId || '(no account)', d.revoked ? 'REVOKED' : 'active', (d.label || '').slice(0, 60));
 } else if (cmd === 'trash') {
@@ -82,6 +97,6 @@ if (cmd === 'account-create') {
   fs.renameSync(src, dest);
   console.log(`restored ${sid}; it is visible in the viewer again.`);
 } else {
-  console.log('commands: account-create "<name>" | accounts | pair-code [minutes] [--account ID] | assign-device <dev> <acct> | reset-key <acct> | devices | trash | restore <sessionId>');
+  console.log('commands: account-create "<name>" [hours] | setup-link <acct> [hours] | accounts | pair-code [minutes] [--account ID] | assign-device <dev> <acct> | reset-key <acct> | devices | trash | restore <sessionId>');
   process.exit(1);
 }

@@ -88,30 +88,67 @@ function redeemPairCode(code, label) {
 
 // ---- accounts (viewer login). Keys are 20 symbols from a 32-symbol alphabet = 100 bits, stored only as hashes.
 const normKey = (k) => String(k || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-function newAccount(name) {
+const fmtKey = (k) => k.match(/.{5}/g).join('-');
+// Setup links: the admin hands out a one-time link; the person opening it receives their key.
+// The admin never sees anyone's key. 16 symbols = 80 bits.
+function issueSetup(accountId, ttlHours = 72) {
   const accounts = readJson(ACCOUNTS_FILE, []);
-  const key = randomCode(20);
-  const id = 'acct_' + crypto.randomBytes(5).toString('hex');
-  accounts.push({ id, name: String(name || '').slice(0, 80), keyHash: sha256(key), createdAt: new Date().toISOString() });
+  const a = accounts.find((x) => x.id === accountId);
+  if (!a) return null;
+  const code = randomCode(16);
+  a.setupHash = sha256(code); a.setupExpiresAt = Date.now() + ttlHours * 3600_000;
   writeJsonAtomic(ACCOUNTS_FILE, accounts);
-  return { id, key: key.match(/.{5}/g).join('-') };
+  return code;
 }
-function resetAccountKey(accountId) {
+function newAccount(name, ttlHours) {
+  const accounts = readJson(ACCOUNTS_FILE, []);
+  const id = 'acct_' + crypto.randomBytes(5).toString('hex');
+  accounts.push({ id, name: String(name || '').slice(0, 80), keyHash: null, createdAt: new Date().toISOString() });
+  writeJsonAtomic(ACCOUNTS_FILE, accounts);
+  return { id, setup: issueSetup(id, ttlHours) };
+}
+// Consumes a setup code: generates the account's key (returned once, stored only as a hash).
+function redeemSetup(code) {
+  const c = normKey(code);
+  if (c.length !== 16) return null;
+  const h = sha256(c);
+  const accounts = readJson(ACCOUNTS_FILE, []);
+  const a = accounts.find((x) => x.setupHash === h && x.setupExpiresAt > Date.now() && !x.disabled);
+  if (!a) return null;
+  const key = randomCode(20);
+  a.keyHash = sha256(key); a.keySetAt = new Date().toISOString();
+  delete a.setupHash; delete a.setupExpiresAt;
+  writeJsonAtomic(ACCOUNTS_FILE, accounts);
+  writeJsonAtomic(WEBSESSIONS_FILE, readJson(WEBSESSIONS_FILE, []).filter((w) => w.accountId !== a.id));
+  return { account: a, key: fmtKey(key) };
+}
+// Lost or exposed key: old key stops working, everyone is signed out, a new setup link is issued.
+function resetAccountKey(accountId, ttlHours) {
+  const accounts = readJson(ACCOUNTS_FILE, []);
+  const a = accounts.find((x) => x.id === accountId);
+  if (!a) return null;
+  a.keyHash = null; a.keyResetAt = new Date().toISOString();
+  writeJsonAtomic(ACCOUNTS_FILE, accounts);
+  writeJsonAtomic(WEBSESSIONS_FILE, readJson(WEBSESSIONS_FILE, []).filter((w) => w.accountId !== accountId));
+  return issueSetup(accountId, ttlHours);
+}
+// Self-service change from the viewer: new key, every other login for the account signed out.
+function changeKey(accountId, keepToken) {
   const accounts = readJson(ACCOUNTS_FILE, []);
   const a = accounts.find((x) => x.id === accountId);
   if (!a) return null;
   const key = randomCode(20);
-  a.keyHash = sha256(key); a.keyResetAt = new Date().toISOString();
+  a.keyHash = sha256(key); a.keySetAt = new Date().toISOString();
   writeJsonAtomic(ACCOUNTS_FILE, accounts);
-  // existing viewer logins for this account are signed out
-  writeJsonAtomic(WEBSESSIONS_FILE, readJson(WEBSESSIONS_FILE, []).filter((w) => w.accountId !== accountId));
-  return key.match(/.{5}/g).join('-');
+  const keep = sha256(String(keepToken || ''));
+  writeJsonAtomic(WEBSESSIONS_FILE, readJson(WEBSESSIONS_FILE, []).filter((w) => w.accountId !== accountId || w.tokenHash === keep));
+  return fmtKey(key);
 }
 function findAccountByKey(key) {
   const k = normKey(key);
   if (k.length !== 20) return null;
   const h = sha256(k);
-  return readJson(ACCOUNTS_FILE, []).find((a) => a.keyHash === h && !a.disabled) || null;
+  return readJson(ACCOUNTS_FILE, []).find((a) => a.keyHash && a.keyHash === h && !a.disabled) || null;
 }
 function getAccount(id) { return readJson(ACCOUNTS_FILE, []).find((a) => a.id === id && !a.disabled) || null; }
 function assignDevice(deviceId, accountId) {
@@ -157,6 +194,6 @@ function endWebSession(token) {
 module.exports = {
   DATA_DIR, AUTH_DIR, REPORTS_DIR, EXPORTS_DIR, TRASH_DIR, DEVICES_FILE, CODES_FILE, ACCOUNTS_FILE, SESSION_RE,
   sha256, readJson, writeJsonAtomic, writeJsonAtomicAsync, findDevice, newPairCode, redeemPairCode,
-  newAccount, resetAccountKey, findAccountByKey, getAccount, assignDevice, deviceIdsForAccount,
+  newAccount, issueSetup, redeemSetup, resetAccountKey, changeKey, findAccountByKey, getAccount, assignDevice, deviceIdsForAccount,
   newWebSession, findWebSession, endWebSession, touchWebAuth,
 };

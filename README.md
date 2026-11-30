@@ -97,13 +97,15 @@ Each person gets an account with a 100-bit login key (`XXXXX-XXXXX-XXXXX-XXXXX`)
 sudo -u fourthcam node /opt/fourthcam/server/admin.js account-create "Name"
 ```
 
-Prints the login key once. Then make that person's car pairing code:
+Prints a one-time **setup link** (`/v?setup=…`, default 72 h). Send it to the person: opening it shows *them* their login key once and signs them in. The key is generated on the server, shown only to them, and stored only as a hash, so you never see it. They can change it any time with **Change key** in the viewer. Then make that person's car pairing code:
 
 ```bash
 sudo -u fourthcam node /opt/fourthcam/server/admin.js pair-code 1440 --account <accountId>
 ```
 
-Other commands: `accounts`, `devices`, `assign-device <deviceId> <accountId>` (move an already-paired car/profile into an account), `reset-key <accountId>` (new key, signs them out everywhere), `trash`, `restore <sessionId>`.
+Other commands: `accounts` (shows whether each person has set their key), `devices`, `assign-device <deviceId> <accountId>` (move an already-paired car/profile into an account), `setup-link <accountId>` (re-issue an unused/expired link), `reset-key <accountId>` (lost or exposed key: old key stops at once, all logins signed out, prints a new setup link), `trash`, `restore <sessionId>`.
+
+What this does and doesn't protect: you can't see or recover anyone's key. As the server operator you can still reset an account (which they would notice, since their key stops working) and you can read the stored recordings directly on disk. Making recordings unreadable to the operator would need encryption inside the car with a key only the owner holds; that is not built.
 
 Security: keys are stored only as SHA-256 hashes; login is limited to 10 attempts / 15 min per IP plus a global brake after 300 failures/hour; cookies are `HttpOnly; SameSite=Strict; Secure`; state-changing requests from other origins are refused; anything not owned by the signed-in account answers 404.
 
@@ -163,6 +165,8 @@ Revoke a device: edit `/data/_auth/devices.json` and add `"revoked": true` to th
 | POST | `/api/report` | `X-Device-Token` | JSON stored in `/data/_reports` |
 | GET | `/api/sessions` | `Authorization: Bearer <ADMIN_TOKEN>` | summary + missing seqs |
 | POST | `/api/v/login`, `/api/v/logout` | login key / cookie | viewer sign-in |
+| POST | `/api/v/setup` | one-time setup code | creates the person's key, returns it once, signs in |
+| POST | `/api/v/change-key` | cookie (+ key unless signed in < 15 min) | new key; other logins signed out |
 | GET | `/api/v/sessions` | cookie | the account's recordings |
 | POST/GET | `/api/v/sessions/:id/export` | cookie | start / poll MP4 preparation (one at a time, low CPU priority) |
 | GET | `/api/v/sessions/:id/file[?dl=1]` | cookie | the MP4 (Range supported) |

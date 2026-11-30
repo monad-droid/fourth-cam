@@ -304,6 +304,28 @@ app.post('/api/v/logout', sameOrigin, (req, res) => {
   res.json({ ok: true });
 });
 const RECENT_MS = 15 * 60_000;   // delete without re-typing the key within 15 min of signing in / confirming
+// Setup link (/v?setup=...): the person opening it gets their key; the admin never sees it.
+app.post('/api/v/setup', loginLimit, globalBrake, sameOrigin, express.json({ limit: '1kb' }), (req, res) => {
+  const r = S.redeemSetup(req.body && req.body.code);
+  if (!r) { noteAuthFail(req.ip); globalFails.n++; log('setup-fail', req.ip); return res.status(400).json({ error: 'invalid or used link' }); }
+  const w = S.newWebSession(r.account.id);
+  setCookie(req, res, w.token, w.maxAgeSec);
+  log('setup', r.account.id);
+  res.json({ ok: true, name: r.account.name, key: r.key });
+});
+// Self-service key change: same rule as delete (key needed unless signed in within 15 min).
+app.post('/api/v/change-key', loginLimit, globalBrake, sameOrigin, requireViewer, express.json({ limit: '1kb' }), (req, res) => {
+  const key = req.body && req.body.key;
+  if (Date.now() - req.webAuthAt >= RECENT_MS || key) {
+    if (!key) return res.status(401).json({ error: 'key required' });
+    const a = S.findAccountByKey(key);
+    if (!a || a.id !== req.accountId) { noteAuthFail(req.ip); globalFails.n++; log('change-key-wrong', req.accountId); return res.status(401).json({ error: 'wrong key' }); }
+  }
+  const newKey = S.changeKey(req.accountId, req.webToken);
+  S.touchWebAuth(req.webToken);
+  log('key-changed', req.accountId);
+  res.json({ ok: true, key: newKey, keyFreeForMs: RECENT_MS });
+});
 app.get('/api/v/me', apiLimit, requireViewer, (req, res) => res.json({
   name: (S.getAccount(req.accountId) || {}).name || '', trashDays: Math.max(0, Number(process.env.TRASH_DAYS ?? 7)),
   keyFreeForMs: Math.max(0, req.webAuthAt + RECENT_MS - Date.now()),

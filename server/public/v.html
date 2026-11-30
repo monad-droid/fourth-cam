@@ -37,6 +37,11 @@
   .confirm p{margin:0 0 10px;font-size:14px}
   .confirm .actions{margin-top:10px}
   button.reallydelete{background:#a33;border-color:#a33;color:#fff}
+  #keypanel{max-width:520px;margin:10vh auto 0}
+  .keybox{font:20px ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.08em;padding:16px;border-radius:10px;background:#0c0e10;border:1px solid var(--line);text-align:center;margin:14px 0;user-select:all;word-break:break-all}
+  .note{font-size:14px;color:var(--dim);margin:0 0 10px}
+  label.chk{display:flex;gap:10px;align-items:center;margin:14px 0}
+  #changebox .confirm{border-color:var(--line);background:var(--card);margin:0 0 14px}
 </style>
 </head>
 <body>
@@ -51,11 +56,21 @@
     </form>
   </section>
 
+  <section id="keypanel" hidden>
+    <h1 id="kptitle">Your login key</h1>
+    <p class="note">This is the only time it is shown. Nobody else has it, including the person who runs this server. Save it in a password manager.</p>
+    <div class="keybox" id="kpkey"></div>
+    <div class="actions"><button id="kpcopy">Copy</button></div>
+    <label class="chk"><input type="checkbox" id="kpok" style="width:auto"> I saved my key somewhere safe</label>
+    <button class="primary" id="kpgo" disabled>Continue</button>
+  </section>
+
   <section id="app" hidden>
     <header>
       <div><h1>Recordings</h1><div class="dim" id="who"></div></div>
-      <div><button id="refresh">Refresh</button> <button id="logout">Sign out</button></div>
+      <div><button id="refresh">Refresh</button> <button id="changekey">Change key</button> <button id="logout">Sign out</button></div>
     </header>
+    <div id="changebox"></div>
     <div id="list"></div>
     <div id="empty" class="dim" hidden>No recordings yet.</div>
   </section>
@@ -74,8 +89,17 @@ const fmtDur = (s) => { s = Math.max(0, Math.round(s)); const h = Math.floor(s /
 const fmtWhen = (iso) => new Date(iso).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
 const el = (tag, attrs = {}, ...kids) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) { if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v); } for (const c of kids) if (c != null) e.append(c); return e; };
 
-function showLogin() { $('app').hidden = true; $('login').hidden = false; $('key').focus(); }
-async function showApp(name) { $('login').hidden = true; $('app').hidden = false; $('who').textContent = name ? `Signed in as ${name}` : ''; await load(); }
+function showLogin(msg) { $('app').hidden = true; $('keypanel').hidden = true; $('login').hidden = false; $('lerr').textContent = msg || ''; $('key').focus(); }
+function showKey(key, title, then) {
+  $('login').hidden = true; $('app').hidden = true; $('keypanel').hidden = false;
+  $('kptitle').textContent = title; $('kpkey').textContent = key;
+  $('kpok').checked = false; $('kpgo').disabled = true;
+  $('kpok').onchange = () => { $('kpgo').disabled = !$('kpok').checked; };
+  $('kpcopy').onclick = async () => { try { await navigator.clipboard.writeText(key); $('kpcopy').textContent = 'Copied'; } catch (_) { $('kpcopy').textContent = 'Select and copy it manually'; } };
+  $('kpgo').onclick = () => { $('kpkey').textContent = ''; $('keypanel').hidden = true; then(); };
+}
+let myName = '';
+async function showApp(name) { myName = name || myName; $('login').hidden = true; $('keypanel').hidden = true; $('app').hidden = false; $('who').textContent = name ? `Signed in as ${name}` : ''; await load(); }
 
 $('lf').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -87,6 +111,28 @@ $('lf').addEventListener('submit', async (e) => {
 });
 $('logout').onclick = async () => { await api('/api/v/logout', { method: 'POST' }); $('list').textContent = ''; showLogin(); };
 $('refresh').onclick = () => load();
+$('changekey').onclick = () => askChangeKey(false);
+function askChangeKey(forceKey) {
+  const box = $('changebox');
+  if (box.firstChild && !forceKey) { box.textContent = ''; return; }
+  box.textContent = '';
+  const needKey = forceKey || Date.now() >= keyFreeUntil;
+  const input = needKey ? el('input', { placeholder: 'Your current login key', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false' }) : null;
+  const err = el('div', { class: 'err' });
+  const go = el('button', { class: 'primary', onclick: async () => {
+    go.disabled = true; err.textContent = '';
+    const r = await api('/api/v/change-key', { method: 'POST', body: JSON.stringify(input ? { key: input.value } : {}) });
+    go.disabled = false;
+    if (r.ok) { noteMe(r.j); box.textContent = ''; return showKey(r.j.key, 'Your new login key', () => showApp(myName)); }
+    if (r.status === 401 && r.j.error === 'login required') return showLogin();
+    if (r.status === 401 && r.j.error === 'key required') return askChangeKey(true);
+    err.textContent = r.status === 401 ? 'That key did not work.' : r.status === 429 ? 'Too many attempts. Try again later.' : 'Could not change the key. Try again.';
+  } }, 'Get a new key');
+  box.append(el('div', { class: 'confirm' },
+    el('p', {}, 'Get a new login key? Your current key stops working and you are signed out everywhere else.' + (needKey ? ' Type your current key to confirm.' : '')),
+    input, el('div', { class: 'actions' }, go, el('button', { onclick: () => { box.textContent = ''; } }, 'Cancel')), err));
+  if (input) input.focus();
+}
 
 const polls = new Map();
 let trashDays = 7, keyFreeUntil = 0;
@@ -183,6 +229,16 @@ function poll(s, actions, status, player) {
 }
 
 (async () => {
+  const setup = new URLSearchParams(location.search).get('setup');
+  if (setup) {
+    history.replaceState(null, '', '/v');   // keep the one-time code out of history
+    const r = await api('/api/v/setup', { method: 'POST', body: JSON.stringify({ code: setup }) });
+    if (r.ok) {
+      const me = await api('/api/v/me'); if (me.ok) noteMe(me.j);
+      return showKey(r.j.key, `Welcome${r.j.name ? ', ' + r.j.name : ''}. Your login key`, () => showApp(r.j.name));
+    }
+    return showLogin(r.status === 429 ? 'Too many attempts. Try again later.' : 'This setup link is invalid, expired, or already used. Ask for a new one.');
+  }
   const r = await api('/api/v/me');
   if (r.ok) { noteMe(r.j); showApp(r.j.name); } else showLogin();
 })();
