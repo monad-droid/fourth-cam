@@ -131,7 +131,7 @@ const WEB_TTL_MS = 30 * 24 * 3600 * 1000;
 function newWebSession(accountId) {
   const token = crypto.randomBytes(32).toString('base64url');
   const list = readJson(WEBSESSIONS_FILE, []).filter((w) => w.expiresAt > Date.now());
-  list.push({ tokenHash: sha256(token), accountId, expiresAt: Date.now() + WEB_TTL_MS });
+  list.push({ tokenHash: sha256(token), accountId, authAt: Date.now(), expiresAt: Date.now() + WEB_TTL_MS });
   writeJsonAtomic(WEBSESSIONS_FILE, list);
   return { token, maxAgeSec: WEB_TTL_MS / 1000 };
 }
@@ -140,6 +140,14 @@ function findWebSession(token) {
   const h = sha256(token);
   const w = readJson(WEBSESSIONS_FILE, []).find((x) => x.tokenHash === h && x.expiresAt > Date.now());
   return w && getAccount(w.accountId) ? w : null;
+}
+// Key typed again (e.g. to confirm a delete): counts as a fresh sign-in for the recent-login rule.
+function touchWebAuth(token) {
+  const h = sha256(String(token || ''));
+  const list = readJson(WEBSESSIONS_FILE, []);
+  const w = list.find((x) => x.tokenHash === h);
+  if (w) { w.authAt = Date.now(); writeJsonAtomic(WEBSESSIONS_FILE, list); }
+  return w ? w.authAt : null;
 }
 function endWebSession(token) {
   const h = sha256(String(token || ''));
@@ -150,5 +158,5 @@ module.exports = {
   DATA_DIR, AUTH_DIR, REPORTS_DIR, EXPORTS_DIR, TRASH_DIR, DEVICES_FILE, CODES_FILE, ACCOUNTS_FILE, SESSION_RE,
   sha256, readJson, writeJsonAtomic, writeJsonAtomicAsync, findDevice, newPairCode, redeemPairCode,
   newAccount, resetAccountKey, findAccountByKey, getAccount, assignDevice, deviceIdsForAccount,
-  newWebSession, findWebSession, endWebSession,
+  newWebSession, findWebSession, endWebSession, touchWebAuth,
 };

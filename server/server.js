@@ -277,6 +277,8 @@ function requireViewer(req, res, next) {
   const w = S.findWebSession(getCookie(req, COOKIE));
   if (!w) return res.status(401).json({ error: 'login required' });
   req.accountId = w.accountId;
+  req.webToken = getCookie(req, COOKIE);
+  req.webAuthAt = w.authAt || 0;   // sessions from before this field existed count as old
   next();
 }
 // Login guessing: 10 tries / 15 min per IP, plus a global brake if failures spike from many IPs.
@@ -301,7 +303,11 @@ app.post('/api/v/logout', sameOrigin, (req, res) => {
   setCookie(req, res, '', 0);
   res.json({ ok: true });
 });
-app.get('/api/v/me', apiLimit, requireViewer, (req, res) => res.json({ name: (S.getAccount(req.accountId) || {}).name || '', trashDays: Math.max(0, Number(process.env.TRASH_DAYS ?? 7)) }));
+const RECENT_MS = 15 * 60_000;   // delete without re-typing the key within 15 min of signing in / confirming
+app.get('/api/v/me', apiLimit, requireViewer, (req, res) => res.json({
+  name: (S.getAccount(req.accountId) || {}).name || '', trashDays: Math.max(0, Number(process.env.TRASH_DAYS ?? 7)),
+  keyFreeForMs: Math.max(0, req.webAuthAt + RECENT_MS - Date.now()),
+}));
 
 function ownedManifest(req, sid) {
   if (!S.SESSION_RE.test(sid)) return null;
@@ -401,8 +407,14 @@ app.post('/api/v/sessions/:sid/delete', loginLimit, globalBrake, sameOrigin, req
   const sid = req.params.sid;
   const m = ownedManifest(req, sid);
   if (!m) return res.status(404).json({ error: 'not found' });
-  const a = S.findAccountByKey(req.body && req.body.key);
-  if (!a || a.id !== req.accountId) { noteAuthFail(req.ip); globalFails.n++; log('delete-wrong-key', req.accountId); return res.status(401).json({ error: 'wrong key' }); }
+  const key = req.body && req.body.key;
+  const recent = Date.now() - req.webAuthAt < RECENT_MS;
+  if (!recent || key) {
+    if (!key) return res.status(401).json({ error: 'key required' });
+    const a = S.findAccountByKey(key);
+    if (!a || a.id !== req.accountId) { noteAuthFail(req.ip); globalFails.n++; log('delete-wrong-key', req.accountId); return res.status(401).json({ error: 'wrong key' }); }
+    S.touchWebAuth(req.webToken);
+  }
   const last = Math.max(...m.chunks.map((c) => Date.parse(c.receivedAt) || 0));
   if (Date.now() - last < 120_000) return res.status(409).json({ error: 'still recording' });
   if ((jobs.get(sid) || {}).state === 'running') return res.status(409).json({ error: 'video is being prepared; try again in a minute' });
@@ -418,7 +430,8 @@ app.post('/api/v/sessions/:sid/delete', loginLimit, globalBrake, sameOrigin, req
     jobs.delete(sid);
     log('deleted', sid, req.accountId);
     if (TRASH_DAYS === 0) purgeTrash();
-    res.json({ ok: true, purgeAfterDays: TRASH_DAYS });
+    const ws = S.findWebSession(req.webToken);
+    res.json({ ok: true, purgeAfterDays: TRASH_DAYS, keyFreeForMs: ws && ws.authAt ? Math.max(0, ws.authAt + RECENT_MS - Date.now()) : 0 });
   } catch (e) { log('delete-error', sid, e.message); res.status(500).json({ error: 'server error' }); }
 });
 async function purgeTrash() {

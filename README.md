@@ -107,7 +107,7 @@ Other commands: `accounts`, `devices`, `assign-device <deviceId> <accountId>` (m
 
 Security: keys are stored only as SHA-256 hashes; login is limited to 10 attempts / 15 min per IP plus a global brake after 300 failures/hour; cookies are `HttpOnly; SameSite=Strict; Secure`; state-changing requests from other origins are refused; anything not owned by the signed-in account answers 404.
 
-**Delete** requires re-typing the login key, is refused while a recording is still uploading (piece received < 2 min ago), and moves the recording to `/data/_trash`, where it is erased after `TRASH_DAYS` (default 7; set in `/etc/fourthcam.env`, `0` = erase immediately). Until then `admin.js restore <sessionId>` brings it back. Exports (MP4s) live in `/data/_exports` and are rebuilt on demand.
+**Delete** needs no key within 15 minutes of signing in (or of last typing the key); after that it asks for the login key again, so a phone left signed in for days can view but not erase. It is refused while a recording is still uploading (piece received < 2 min ago), and moves the recording to `/data/_trash`, where it is erased after `TRASH_DAYS` (default 7; set in `/etc/fourthcam.env`, `0` = erase immediately). Until then `admin.js restore <sessionId>` brings it back. Exports (MP4s) live in `/data/_exports` and are rebuilt on demand.
 
 Pairing code (valid 15 min, single use):
 
@@ -186,7 +186,7 @@ Honest limits:
 - **Upload bandwidth.** Bitrate is Chromium's default for the resolution the camera gives. If the car's uplink is slower than the bitrate, chunks pile up in IndexedDB. They're kept, not lost, but they reach the server late, and that's exactly the footage that's at risk if the car is taken. Check `manifest.json` receive times against client times after test (c).
 - **Requested 1920×1080 ideal.** Chrome defaults to 640×480 if you ask for nothing. Whatever Tesla actually provides shows up in /test and in the `segment-start` event.
 - **Audio:** echo cancellation and noise suppression are off (they can suppress a voice at the window); auto gain is on.
-- **Users can delete their own recordings** (key re-entry, 7-day trash). Chunks are still never overwritten.
+- **Users can delete their own recordings** (key re-entry unless signed in within 15 min, 7-day trash). Chunks are still never overwritten.
 - **"Write-once" is enforced by the app, not the filesystem.** Root on the server can still delete files. The manifest hashes prove consistency, not provenance. For stronger guarantees, copy sessions off-box (e.g. a nightly rsync to storage you control).
 - **The token lives in localStorage.** A Tesla software update or a browser data clear could wipe it, and then /r just shows the blank notes screen. Re-pair if that happens. Opening /test is a quick way to check: a blank page means it's unpaired.
 - **"Token-protected" /test:** the page is served to anyone but does nothing without a token, and `/api/report` rejects requests without one. The HTML contains no secrets.
