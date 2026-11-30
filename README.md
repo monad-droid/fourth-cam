@@ -89,6 +89,26 @@ If your Caddyfile already has a global options block or other sites, appending i
 
 ## 3. Operating it
 
+### Accounts and the viewer (`fourthcam.com/v`)
+
+Each person gets an account with a 100-bit login key (`XXXXX-XXXXX-XXXXX-XXXXX`). They sign in at `/v` on a phone or computer (30-day cookie), see only their own recordings, and can **Prepare video → Play / Download**, view the **Integrity record** (receive times + SHA-256 per piece), and **Delete**.
+
+```bash
+sudo -u fourthcam node /opt/fourthcam/server/admin.js account-create "Name"
+```
+
+Prints the login key once. Then make that person's car pairing code:
+
+```bash
+sudo -u fourthcam node /opt/fourthcam/server/admin.js pair-code 1440 --account <accountId>
+```
+
+Other commands: `accounts`, `devices`, `assign-device <deviceId> <accountId>` (move an already-paired car/profile into an account), `reset-key <accountId>` (new key, signs them out everywhere), `trash`, `restore <sessionId>`.
+
+Security: keys are stored only as SHA-256 hashes; login is limited to 10 attempts / 15 min per IP plus a global brake after 300 failures/hour; cookies are `HttpOnly; SameSite=Strict; Secure`; state-changing requests from other origins are refused; anything not owned by the signed-in account answers 404.
+
+**Delete** requires re-typing the login key, is refused while a recording is still uploading (piece received < 2 min ago), and moves the recording to `/data/_trash`, where it is erased after `TRASH_DAYS` (default 7; set in `/etc/fourthcam.env`, `0` = erase immediately). Until then `admin.js restore <sessionId>` brings it back. Exports (MP4s) live in `/data/_exports` and are rebuilt on demand.
+
 Pairing code (valid 15 min, single use):
 
 ```bash
@@ -142,6 +162,12 @@ Revoke a device: edit `/data/_auth/devices.json` and add `"revoked": true` to th
 | POST | `/api/events/:sessionId` | `X-Device-Token` | `{events:[...]}` appended to `events.jsonl` |
 | POST | `/api/report` | `X-Device-Token` | JSON stored in `/data/_reports` |
 | GET | `/api/sessions` | `Authorization: Bearer <ADMIN_TOKEN>` | summary + missing seqs |
+| POST | `/api/v/login`, `/api/v/logout` | login key / cookie | viewer sign-in |
+| GET | `/api/v/sessions` | cookie | the account's recordings |
+| POST/GET | `/api/v/sessions/:id/export` | cookie | start / poll MP4 preparation (one at a time, low CPU priority) |
+| GET | `/api/v/sessions/:id/file[?dl=1]` | cookie | the MP4 (Range supported) |
+| GET | `/api/v/sessions/:id/manifest` | cookie | integrity record |
+| POST | `/api/v/sessions/:id/delete` | cookie + login key | move to trash |
 
 A session belongs to the device that created it, so other devices get 403. 30 failed auth attempts per IP in 15 minutes block that IP with 429 for the rest of the window. There's a general cap of 1500 API requests per minute per IP, set high so a backlog can flush quickly. Logging covers errors, auth failures, pairing and rate-limit hits only. Caddy access logs are off.
 
@@ -160,6 +186,7 @@ Honest limits:
 - **Upload bandwidth.** Bitrate is Chromium's default for the resolution the camera gives. If the car's uplink is slower than the bitrate, chunks pile up in IndexedDB. They're kept, not lost, but they reach the server late, and that's exactly the footage that's at risk if the car is taken. Check `manifest.json` receive times against client times after test (c).
 - **Requested 1920×1080 ideal.** Chrome defaults to 640×480 if you ask for nothing. Whatever Tesla actually provides shows up in /test and in the `segment-start` event.
 - **Audio:** echo cancellation and noise suppression are off (they can suppress a voice at the window); auto gain is on.
+- **Users can delete their own recordings** (key re-entry, 7-day trash). Chunks are still never overwritten.
 - **"Write-once" is enforced by the app, not the filesystem.** Root on the server can still delete files. The manifest hashes prove consistency, not provenance. For stronger guarantees, copy sessions off-box (e.g. a nightly rsync to storage you control).
 - **The token lives in localStorage.** A Tesla software update or a browser data clear could wipe it, and then /r just shows the blank notes screen. Re-pair if that happens. Opening /test is a quick way to check: a blank page means it's unpaired.
 - **"Token-protected" /test:** the page is served to anyone but does nothing without a token, and `/api/report` rejects requests without one. The HTML contains no secrets.

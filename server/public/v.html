@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Recordings</title>
+<style>
+  :root{--bg:#111316;--card:#1a1d21;--line:#2a2e34;--text:#e6e8eb;--dim:#8b929b;--accent:#3e6ae1;--warn:#d9a43a;--bad:#d9534f;--ok:#3fa66b}
+  *{box-sizing:border-box}
+  html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  main{max-width:760px;margin:0 auto;padding:20px 16px 60px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+  h1{font-size:20px;margin:0;font-weight:600}
+  .dim{color:var(--dim)}
+  button,.btn{font:inherit;border:1px solid var(--line);background:#23272d;color:var(--text);padding:9px 14px;border-radius:8px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:6px}
+  button.primary,.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.55;cursor:default}
+  input{font:16px ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.06em;width:100%;padding:12px;border-radius:8px;border:1px solid var(--line);background:#0c0e10;color:var(--text);text-transform:uppercase}
+  #login{max-width:420px;margin:12vh auto 0}
+  #login p{margin:0 0 14px}
+  #login form{display:flex;flex-direction:column;gap:12px}
+  .err{color:var(--bad);min-height:1.4em}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+  .row{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:6px 12px}
+  .when{font-weight:600}
+  .meta{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px;color:var(--dim);margin-top:4px}
+  .tag{font-size:12px;padding:1px 8px;border-radius:10px;border:1px solid var(--line)}
+  .tag.warn{color:var(--warn);border-color:#5a4a22}
+  .tag.ok{color:var(--ok);border-color:#24503a}
+  .actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  video{width:100%;max-height:60vh;background:#000;border-radius:8px;margin-top:12px;display:block}
+  .report{font-size:13px;color:var(--dim);margin-top:8px}
+  #empty{padding:40px 0;text-align:center}
+  button.danger{color:#e88;border-color:#4a2a2a;background:transparent;margin-left:auto}
+  .confirm{margin-top:12px;padding:12px;border:1px solid #4a2a2a;border-radius:8px;background:#1f1517}
+  .confirm p{margin:0 0 10px;font-size:14px}
+  .confirm .actions{margin-top:10px}
+  button.reallydelete{background:#a33;border-color:#a33;color:#fff}
+</style>
+</head>
+<body>
+<main>
+  <section id="login" hidden>
+    <h1>Recordings</h1>
+    <p class="dim">Enter your login key.</p>
+    <form id="lf">
+      <input id="key" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX-XXXXX-XXXXX" maxlength="40" required>
+      <button class="primary" id="lb">Sign in</button>
+      <div class="err" id="lerr"></div>
+    </form>
+  </section>
+
+  <section id="app" hidden>
+    <header>
+      <div><h1>Recordings</h1><div class="dim" id="who"></div></div>
+      <div><button id="refresh">Refresh</button> <button id="logout">Sign out</button></div>
+    </header>
+    <div id="list"></div>
+    <div id="empty" class="dim" hidden>No recordings yet.</div>
+  </section>
+</main>
+<script>
+(() => {
+'use strict';
+const $ = (id) => document.getElementById(id);
+const api = async (url, opts = {}) => {
+  const r = await fetch(url, { credentials: 'same-origin', ...opts, headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) } });
+  const j = await r.json().catch(() => ({}));
+  return { status: r.status, ok: r.ok, j };
+};
+const fmtBytes = (b) => b > 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b > 1e6 ? (b / 1e6).toFixed(1) + ' MB' : Math.round(b / 1e3) + ' KB';
+const fmtDur = (s) => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`; };
+const fmtWhen = (iso) => new Date(iso).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+const el = (tag, attrs = {}, ...kids) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) { if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v); } for (const c of kids) if (c != null) e.append(c); return e; };
+
+function showLogin() { $('app').hidden = true; $('login').hidden = false; $('key').focus(); }
+async function showApp(name) { $('login').hidden = true; $('app').hidden = false; $('who').textContent = name ? `Signed in as ${name}` : ''; await load(); }
+
+$('lf').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('lb').disabled = true; $('lerr').textContent = '';
+  const r = await api('/api/v/login', { method: 'POST', body: JSON.stringify({ key: $('key').value }) });
+  $('lb').disabled = false;
+  if (r.ok) { $('key').value = ''; const me = await api('/api/v/me'); if (me.ok) trashDays = me.j.trashDays; showApp(r.j.name); }
+  else $('lerr').textContent = r.status === 429 ? 'Too many attempts. Try again later.' : 'That key did not work.';
+});
+$('logout').onclick = async () => { await api('/api/v/logout', { method: 'POST' }); $('list').textContent = ''; showLogin(); };
+$('refresh').onclick = () => load();
+
+const polls = new Map();
+let trashDays = 7;
+async function load() {
+  const r = await api('/api/v/sessions');
+  if (r.status === 401) return showLogin();
+  const list = $('list'); list.textContent = '';
+  const sessions = (r.j.sessions || []);
+  $('empty').hidden = sessions.length > 0;
+  for (const s of sessions) list.append(card(s));
+}
+
+function card(s) {
+  const dur = s.endedAt ? (new Date(s.endedAt) - new Date(s.startedAt)) / 1000 : s.chunks * 3;
+  const tags = [];
+  if (s.missing) tags.push(el('span', { class: 'tag warn' }, `${s.missing} piece${s.missing > 1 ? 's' : ''} missing`));
+  if (s.segments > 1) tags.push(el('span', { class: 'tag warn', title: 'The camera was interrupted and recording restarted' }, `${s.segments} parts`));
+  const status = el('div', { class: 'report' });
+  const actions = el('div', { class: 'actions' });
+  const player = el('div');
+  const confirmBox = el('div');
+  const c = el('div', { class: 'card' },
+    el('div', { class: 'row' }, el('div', { class: 'when' }, fmtWhen(s.startedAt)), el('div', {}, ...tags)),
+    el('div', { class: 'meta' }, el('span', {}, `about ${fmtDur(dur)}`), el('span', {}, fmtBytes(s.bytes)), el('span', {}, `${s.chunks} pieces`)),
+    actions, status, player, confirmBox);
+  render(s, s.export, actions, status, player);
+  actions.dataset.sid = s.sessionId;
+  c.deleteUi = () => askDelete(s, c, confirmBox);
+  return c;
+}
+
+function render(s, ex, actions, status, player) {
+  actions.textContent = ''; status.textContent = '';
+  queueMicrotask(() => actions.append(el('button', { class: 'danger', onclick: () => actions.closest('.card').deleteUi() }, 'Delete')));
+  const fileUrl = `/api/v/sessions/${encodeURIComponent(s.sessionId)}/file`;
+  if (ex.state === 'ready') {
+    const rep = ex.report || {};
+    actions.append(
+      el('button', { class: 'primary', onclick: () => { player.textContent = ''; player.append(el('video', { src: fileUrl, controls: '', playsinline: '', preload: 'metadata' })); } }, 'Play'),
+      el('a', { class: 'btn', href: fileUrl + '?dl=1' }, rep.kind === 'audio' ? 'Download audio' : 'Download video'),
+      el('a', { class: 'btn', href: `/api/v/sessions/${encodeURIComponent(s.sessionId)}/manifest`, title: 'Server receive times and SHA-256 of every piece' }, 'Integrity record'));
+    const bits = [`${rep.verified}/${rep.chunks} pieces verified`];
+    if (rep.durationSec) bits.push(`${fmtDur(rep.durationSec)} long`);
+    if (rep.badHashes && rep.badHashes.length) bits.push(`${rep.badHashes.length} failed verification`);
+    if (rep.gapsBetweenSegmentsSec && rep.gapsBetweenSegmentsSec.length) bits.push(`gaps: ${rep.gapsBetweenSegmentsSec.map((g) => g.seconds + ' s').join(', ')}`);
+    status.textContent = bits.join(' · ');
+  } else if (ex.state === 'queued' || ex.state === 'running') {
+    actions.append(el('button', { disabled: '' }, ex.state === 'queued' ? 'Waiting…' : 'Preparing video…'));
+    poll(s, actions, status, player);
+  } else {
+    actions.append(el('button', { class: 'primary', onclick: async (e) => {
+      e.target.disabled = true;
+      const r = await api(`/api/v/sessions/${encodeURIComponent(s.sessionId)}/export`, { method: 'POST' });
+      if (r.status === 401) return showLogin();
+      render(s, r.j, actions, status, player);
+    } }, ex.state === 'stale' ? 'Prepare again (new pieces arrived)' : 'Prepare video'));
+    if (ex.state === 'error') status.textContent = 'Preparing failed. Try again; if it keeps failing, check the server log.';
+  }
+}
+
+function askDelete(s, card, box) {
+  if (box.firstChild) { box.textContent = ''; return; }
+  const input = el('input', { placeholder: 'Your login key', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false' });
+  const err = el('div', { class: 'err' });
+  const go = el('button', { class: 'reallydelete', onclick: async () => {
+    go.disabled = true; err.textContent = '';
+    const r = await api(`/api/v/sessions/${encodeURIComponent(s.sessionId)}/delete`, { method: 'POST', body: JSON.stringify({ key: input.value }) });
+    go.disabled = false;
+    if (r.ok) { card.remove(); if (!document.querySelector('.card')) $('empty').hidden = false; return; }
+    if (r.status === 401 && r.j.error === 'login required') return showLogin();
+    err.textContent = r.status === 401 ? 'That key did not work.' : r.status === 429 ? 'Too many attempts. Try again later.'
+      : r.status === 409 ? (r.j.error === 'still recording' ? 'This recording is still uploading. Try again in a couple of minutes.' : r.j.error) : 'Could not delete. Try again.';
+  } }, 'Delete recording');
+  box.append(el('div', { class: 'confirm' },
+    el('p', {}, `Delete this recording? It disappears from this list now and is ${trashDays ? `erased from the server after ${trashDays} day${trashDays === 1 ? '' : 's'}` : 'erased from the server immediately'}. Type your login key to confirm.`),
+    input, el('div', { class: 'actions' }, go, el('button', { onclick: () => { box.textContent = ''; } }, 'Cancel')), err));
+  input.focus();
+}
+
+function poll(s, actions, status, player) {
+  if (polls.has(s.sessionId)) return;
+  const t = setInterval(async () => {
+    const r = await api(`/api/v/sessions/${encodeURIComponent(s.sessionId)}/export`);
+    if (r.status === 401) { clearInterval(t); polls.delete(s.sessionId); return showLogin(); }
+    if (r.j.state !== 'queued' && r.j.state !== 'running') { clearInterval(t); polls.delete(s.sessionId); render(s, r.j, actions, status, player); }
+  }, 2000);
+  polls.set(s.sessionId, t);
+}
+
+(async () => {
+  const r = await api('/api/v/me');
+  if (r.ok) { if (r.j.trashDays !== undefined) trashDays = r.j.trashDays; showApp(r.j.name); } else showLogin();
+})();
+})();
+</script>
+</body>
+</html>

@@ -5,6 +5,7 @@ const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
 const S = require('./lib/store');
+const { exportSession } = require('./lib/exporter');
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -99,6 +100,7 @@ app.get('/', page('index.html'));
 app.get('/r', page('r.html'));
 app.get('/test', page('test.html'));
 app.get('/pair', page('pair.html'));
+app.get('/v', page('v.html'));
 app.get('/robots.txt', (req, res) => res.type('text/plain').send('User-agent: *\nDisallow: /\n'));
 
 // ---- per-session manifest, writes serialized per session ----
@@ -253,6 +255,185 @@ app.get('/api/sessions', apiLimit, requireAdmin, async (req, res) => {
     res.status(500).json({ error: 'server error' });
   }
 });
+
+// =====================  viewer (/v): accounts, list, play, download  =====================
+const COOKIE = 'fc_v';
+function getCookie(req, name) {
+  for (const part of (req.get('Cookie') || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) { try { return decodeURIComponent(part.slice(i + 1).trim()); } catch (_) { return null; } }
+  }
+  return null;
+}
+function setCookie(req, res, value, maxAgeSec) {
+  res.append('Set-Cookie', `${COOKIE}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}${req.secure ? '; Secure' : ''}`);
+}
+function sameOrigin(req, res, next) {   // state-changing viewer requests must come from our own page
+  const o = req.get('Origin');
+  if (o && o !== `${req.protocol}://${req.get('host')}`) return res.status(403).json({ error: 'forbidden' });
+  next();
+}
+function requireViewer(req, res, next) {
+  const w = S.findWebSession(getCookie(req, COOKIE));
+  if (!w) return res.status(401).json({ error: 'login required' });
+  req.accountId = w.accountId;
+  next();
+}
+// Login guessing: 10 tries / 15 min per IP, plus a global brake if failures spike from many IPs.
+const loginLimit = limiter('login', 10, 15 * 60_000);
+let globalFails = { n: 0, reset: Date.now() + 3600_000 };
+function globalBrake(req, res, next) {
+  if (globalFails.reset < Date.now()) globalFails = { n: 0, reset: Date.now() + 3600_000 };
+  if (globalFails.n >= 300) { log('login-brake'); return res.status(429).json({ error: 'try again later' }); }
+  next();
+}
+app.post('/api/v/login', loginLimit, globalBrake, sameOrigin, express.json({ limit: '1kb' }), (req, res) => {
+  if (authBlocked(req.ip)) return res.status(429).json({ error: 'try again later' });
+  const a = S.findAccountByKey(req.body && req.body.key);
+  if (!a) { noteAuthFail(req.ip); globalFails.n++; log('login-fail', req.ip); return res.status(401).json({ error: 'wrong key' }); }
+  const w = S.newWebSession(a.id);
+  setCookie(req, res, w.token, w.maxAgeSec);
+  log('login', a.id);
+  res.json({ ok: true, name: a.name });
+});
+app.post('/api/v/logout', sameOrigin, (req, res) => {
+  S.endWebSession(getCookie(req, COOKIE));
+  setCookie(req, res, '', 0);
+  res.json({ ok: true });
+});
+app.get('/api/v/me', apiLimit, requireViewer, (req, res) => res.json({ name: (S.getAccount(req.accountId) || {}).name || '', trashDays: Math.max(0, Number(process.env.TRASH_DAYS ?? 7)) }));
+
+function ownedManifest(req, sid) {
+  if (!S.SESSION_RE.test(sid)) return null;
+  const m = S.readJson(path.join(S.DATA_DIR, sid, 'manifest.json'), null);
+  return m && S.deviceIdsForAccount(req.accountId).has(m.deviceId) ? m : null;
+}
+const exportDir = (sid) => path.join(S.EXPORTS_DIR, sid);
+function exportMeta(sid) { return S.readJson(path.join(exportDir(sid), 'meta.json'), null); }
+function exportState(sid, m) {
+  const job = jobs.get(sid);
+  if (job && (job.state === 'queued' || job.state === 'running')) return { state: job.state };
+  const meta = exportMeta(sid);
+  if (meta && meta.chunks === m.chunks.length) return { state: 'ready', report: meta.report };
+  if (job && job.state === 'error') return { state: 'error', error: job.error };
+  return { state: meta ? 'stale' : 'none' };
+}
+
+app.get('/api/v/sessions', apiLimit, requireViewer, async (req, res) => {
+  try {
+    const mine = S.deviceIdsForAccount(req.accountId);
+    const names = (await fsp.readdir(S.DATA_DIR)).filter((n) => S.SESSION_RE.test(n)).sort().reverse();
+    const out = [];
+    for (const sid of names) {
+      const m = S.readJson(path.join(S.DATA_DIR, sid, 'manifest.json'), null);
+      if (!m || !mine.has(m.deviceId) || !m.chunks.length) continue;
+      const seqs = m.chunks.map((c) => c.seq);
+      const max = Math.max(...seqs);
+      const times = m.chunks.map((c) => c.clientTime).filter(Boolean);
+      out.push({
+        sessionId: sid, deviceId: m.deviceId, createdAt: m.createdAt,
+        startedAt: times.length ? new Date(Math.min(...times) - 3000).toISOString() : m.createdAt,
+        endedAt: times.length ? new Date(Math.max(...times)).toISOString() : null,
+        chunks: m.chunks.length, bytes: m.chunks.reduce((a, c) => a + c.bytes, 0),
+        segments: new Set(m.chunks.map((c) => c.segment)).size,
+        missing: max + 1 - new Set(seqs).size,
+        export: exportState(sid, m),
+      });
+    }
+    res.json({ sessions: out });
+  } catch (e) { log('v-sessions-error', e.message); res.status(500).json({ error: 'server error' }); }
+});
+
+// one export at a time, low CPU priority (this server also runs other things)
+const jobs = new Map();
+let exportChain = Promise.resolve();
+function queueExport(sid) {
+  jobs.set(sid, { state: 'queued' });
+  exportChain = exportChain.then(async () => {
+    jobs.set(sid, { state: 'running' });
+    const m = S.readJson(path.join(S.DATA_DIR, sid, 'manifest.json'), null);
+    const tmp = `${exportDir(sid)}.tmp-${crypto.randomBytes(3).toString('hex')}`;
+    try {
+      const { final, report } = await exportSession(sid, tmp, { lowPriority: true, threads: 2 });
+      await fsp.writeFile(path.join(tmp, 'meta.json'), JSON.stringify({ chunks: m.chunks.length, file: path.basename(final), report, finishedAt: new Date().toISOString() }, null, 2));
+      await fsp.rm(exportDir(sid), { recursive: true, force: true });
+      await fsp.rename(tmp, exportDir(sid));
+      jobs.delete(sid);
+    } catch (e) {
+      log('export-error', sid, e.message);
+      jobs.set(sid, { state: 'error', error: 'export failed' });
+      await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+}
+app.post('/api/v/sessions/:sid/export', apiLimit, sameOrigin, requireViewer, (req, res) => {
+  const m = ownedManifest(req, req.params.sid);
+  if (!m) return res.status(404).json({ error: 'not found' });
+  const st = exportState(req.params.sid, m);
+  if (st.state !== 'ready' && st.state !== 'queued' && st.state !== 'running') queueExport(req.params.sid);
+  res.json(exportState(req.params.sid, m));
+});
+app.get('/api/v/sessions/:sid/export', apiLimit, requireViewer, (req, res) => {
+  const m = ownedManifest(req, req.params.sid);
+  if (!m) return res.status(404).json({ error: 'not found' });
+  res.json(exportState(req.params.sid, m));
+});
+app.get('/api/v/sessions/:sid/file', apiLimit, requireViewer, (req, res) => {
+  const sid = req.params.sid;
+  const m = ownedManifest(req, sid);
+  const meta = m && exportMeta(sid);
+  if (!meta) return res.status(404).json({ error: 'not found' });
+  const name = req.query.dl ? `recording-${sid}${path.extname(meta.file)}` : null;
+  res.set('Cache-Control', 'private, no-store');
+  if (name) res.attachment(name);
+  res.sendFile(path.join(exportDir(sid), meta.file));   // supports Range, so the player can seek
+});
+app.get('/api/v/sessions/:sid/manifest', apiLimit, requireViewer, (req, res) => {
+  const m = ownedManifest(req, req.params.sid);
+  if (!m) return res.status(404).json({ error: 'not found' });
+  res.attachment(`manifest-${req.params.sid}.json`).json(m);
+});
+
+// Delete: needs the login key again (a grabbed, signed-in phone can't erase anything), moves the
+// recording to _trash, and it is erased for good after TRASH_DAYS (default 7). Admin can restore before then.
+const TRASH_DAYS = Math.max(0, Number(process.env.TRASH_DAYS ?? 7));
+app.post('/api/v/sessions/:sid/delete', loginLimit, globalBrake, sameOrigin, requireViewer, express.json({ limit: '1kb' }), async (req, res) => {
+  const sid = req.params.sid;
+  const m = ownedManifest(req, sid);
+  if (!m) return res.status(404).json({ error: 'not found' });
+  const a = S.findAccountByKey(req.body && req.body.key);
+  if (!a || a.id !== req.accountId) { noteAuthFail(req.ip); globalFails.n++; log('delete-wrong-key', req.accountId); return res.status(401).json({ error: 'wrong key' }); }
+  const last = Math.max(...m.chunks.map((c) => Date.parse(c.receivedAt) || 0));
+  if (Date.now() - last < 120_000) return res.status(409).json({ error: 'still recording' });
+  if ((jobs.get(sid) || {}).state === 'running') return res.status(409).json({ error: 'video is being prepared; try again in a minute' });
+  try {
+    await withLock(sid, async () => {
+      await fsp.mkdir(S.TRASH_DIR, { recursive: true, mode: 0o700 });
+      const dest = path.join(S.TRASH_DIR, `${sid}@${Date.now()}`);
+      await fsp.rename(path.join(S.DATA_DIR, sid), dest);
+      await fsp.writeFile(path.join(dest, 'deleted.json'), JSON.stringify({ deletedAt: new Date().toISOString(), accountId: req.accountId, purgeAfterDays: TRASH_DAYS }), { mode: 0o600 });
+      manifests.delete(sid);
+    });
+    await fsp.rm(exportDir(sid), { recursive: true, force: true });
+    jobs.delete(sid);
+    log('deleted', sid, req.accountId);
+    if (TRASH_DAYS === 0) purgeTrash();
+    res.json({ ok: true, purgeAfterDays: TRASH_DAYS });
+  } catch (e) { log('delete-error', sid, e.message); res.status(500).json({ error: 'server error' }); }
+});
+async function purgeTrash() {
+  let names = [];
+  try { names = await fsp.readdir(S.TRASH_DIR); } catch (_) { return; }
+  for (const n of names) {
+    const at = Number(n.split('@')[1]);
+    if (at && Date.now() - at >= TRASH_DAYS * 86400_000) {
+      await fsp.rm(path.join(S.TRASH_DIR, n), { recursive: true, force: true }).catch((e) => log('purge-error', n, e.message));
+      log('purged', n);
+    }
+  }
+}
+setInterval(purgeTrash, 3600_000).unref();
+purgeTrash();
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'not found' }));
 app.use((req, res) => res.status(404).type('text/plain').send('Not found'));
